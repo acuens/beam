@@ -64,7 +64,7 @@ body {
   min-height: 100dvh;
   background: var(--page-bg);
   color: var(--fg);
-  font-family: 'WenKaiLocal', 'LXGW WenKai Screen', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  font-family: 'WenKaiLocal', 'LXGW WenKai Screen', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
   -webkit-font-smoothing: antialiased;
   -webkit-text-size-adjust: 100%;
   display: flex; flex-direction: column; align-items: center;
@@ -72,6 +72,12 @@ body {
   gap: 12px;
   overflow-x: hidden;
   transition: background-color 0.16s ease, color 0.16s ease;
+}
+/* Phones and tablets: the font the reader chose for the device, no desktop font names. */
+@media (hover: none) and (pointer: coarse) {
+  body {
+    font-family: system-ui, -apple-system, sans-serif;
+  }
 }
 .mono {
   font-family: 'WenKaiMonoLocal', 'WenKaiLocal', 'LXGW WenKai Screen', ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace;

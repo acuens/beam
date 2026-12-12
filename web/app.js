@@ -360,7 +360,7 @@ function transferItem(name, size) {
     if (it.xhr) it.xhr.abort();
   });
   top.append(it.btn);
-  it.meta = el('div', 'item-meta mono');
+  it.meta = el('div', 'item-meta tnum');
   setStatus(it, () => `${fmtSize(size)} · ${t('waiting')}`);
   it.li.append(it.bar, top, it.meta);
   $('transfers').prepend(it.li);
@@ -377,7 +377,7 @@ function progress(it, done, t0) {
 function finish(it, fn, ok) {
   it.btn.remove();
   setStatus(it, fn);
-  it.meta.className = 'item-meta mono ' + (ok ? 'ok' : 'bad');
+  it.meta.className = 'item-meta tnum ' + (ok ? 'ok' : 'bad');
   if (ok) it.bar.style.width = '100%';
   else it.bar.style.width = '0';
 }
@@ -584,7 +584,7 @@ function renderOut(force) {
     } else {
       top.append(button(t('download'), 'btn small primary', () => download(f)));
     }
-    const meta = el('div', 'item-meta mono', fmtSize(f.size) + (!isHost && f.size > DIRECT_MIN ? ' · ' + t('dlBig') : ''));
+    const meta = el('div', 'item-meta tnum', fmtSize(f.size) + (!isHost && f.size > DIRECT_MIN ? ' · ' + t('dlBig') : ''));
     outMeta.set(f.id, { meta, base: meta.textContent });
     li.append(top, meta);
     ul.append(li);
@@ -596,7 +596,7 @@ function renderOutStates() {
   for (const [id, m] of outMeta) {
     const st = dls.get(id);
     m.meta.textContent = st ? st.text() : m.base;
-    m.meta.className = 'item-meta mono' + (st && st.ok ? ' ok' : st && st.bad ? ' bad' : '');
+    m.meta.className = 'item-meta tnum' + (st && st.ok ? ' ok' : st && st.bad ? ' bad' : '');
   }
 }
 
@@ -612,18 +612,20 @@ function renderIn() {
     const bar = el('div', 'bar');
     const top = el('div', 'item-top');
     top.append(el('span', 'item-name', f.name));
-    let text, cls = 'item-meta mono';
+    const meta = el('div', 'item-meta tnum');
     if (f.st === 'ok') {
-      text = `${fmtSize(f.size)} · ${t('inOk', { h: f.sha.slice(0, 16) })}`;
-      cls += ' ok';
+      // "<size> · Saved · SHA-256 <digest>…": the digest alone is a technical field
+      const [before, after] = t('inOk', { h: '\u0000' }).split('\u0000');
+      meta.append(`${fmtSize(f.size)} · ${before}`, el('span', 'mono', f.sha.slice(0, 16)), after || '');
+      meta.classList.add('ok');
     } else if (f.st === 'fail') {
-      text = t('inFail');
-      cls += ' bad';
+      meta.textContent = t('inFail');
+      meta.classList.add('bad');
     } else {
-      text = `${t('inRecv')} · ${fmtSize(f.got)} / ${fmtSize(f.size)}`;
+      meta.textContent = `${t('inRecv')} · ${fmtSize(f.got)} / ${fmtSize(f.size)}`;
       bar.style.width = (f.size ? f.got * 100 / f.size : 0).toFixed(1) + '%';
     }
-    li.append(bar, top, el('div', cls, text));
+    li.append(bar, top, meta);
     ul.append(li);
   }
 }
@@ -658,7 +660,7 @@ function renderMsgs() {
     const li = el('li', 'item');
     const head = el('div', 'msg-head');
     head.append(el('span', 'who', m.from === 'pc' ? t('fromPc') : t('fromPhone')));
-    head.append(el('span', 'mono', new Date(m.t).toLocaleTimeString(ui.lang === 'zh' ? 'zh-CN' : 'en', { hour: '2-digit', minute: '2-digit' })));
+    head.append(el('span', 'tnum', new Date(m.t).toLocaleTimeString(ui.lang === 'zh' ? 'zh-CN' : 'en', { hour: '2-digit', minute: '2-digit' })));
     const acts = el('span', 'acts');
     acts.append(button(t('copy'), 'btn small', async () => flash((await copyText(m.text)) ? t('copied') : t('copyFail'))));
     if (isHost) {
@@ -754,9 +756,9 @@ function renderIps() {
   box.textContent = '';
   const ips = info.ips.length ? info.ips : [{ ip: info.ip, name: 'localhost', virt: 0 }];
   for (const x of ips) {
-    const b = el('button', 'pill mono' + (x.ip === currentIp ? ' active' : ''));
+    const b = el('button', 'pill' + (x.ip === currentIp ? ' active' : ''));
     b.type = 'button';
-    b.append(document.createTextNode(x.ip), el('span', 'pill-name', x.name));
+    b.append(el('span', 'mono', x.ip), el('span', 'pill-name', x.name));
     b.addEventListener('click', () => showQr(x.ip));
     box.append(b);
   }

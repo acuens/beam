@@ -133,7 +133,18 @@ def audit_web(d):
     check(re.search(r"button,\s*input,\s*select,\s*textarea\s*\{\s*font-family:\s*inherit;\s*\}", css) is not None,
           "form controls inherit the font")
     check("local('LXGW WenKai GB Screen')" in css and "local('霞鹜文楷 GB 屏幕阅读版')" in css, "WenKai from local() only")
-    check(re.search(r"body\s*\{[^}]*font-family:\s*'WenKaiLocal'", css) is not None, "body font starts with WenKaiLocal")
+    body = re.search(r"\nbody\s*\{([^}]*)\}", css)
+    check(body is not None and re.search(r"font-family:\s*'WenKaiLocal'", body.group(1)) is not None,
+          "body font starts with WenKaiLocal (installed LXGW WenKai on desktops)")
+    check(re.search(r"font-family:[^;]*\bsystem-ui\b", body.group(1)) is not None, "body font falls back to system-ui")
+    check(not re.search(r"PingFang|Hiragino|Microsoft YaHei", body.group(1)), "no platform font named before system-ui")
+    touch = re.search(r"@media \(hover: none\) and \(pointer: coarse\)\s*\{\s*body\s*\{\s*"
+                      r"font-family:\s*system-ui, -apple-system, sans-serif;\s*\}\s*\}", css)
+    check(touch is not None, "phones and tablets follow the device's system font")
+    # .mono is for technical fields only (badge, URLs, paths, digests, addresses), never for
+    # translated status lines or times
+    check("'item-meta mono" not in js and "el('span', 'mono', new Date" not in js and "'pill mono" not in js,
+          "status lines, message times and address pills are not .mono")
     check(re.search(r"\.mono\s*\{[^}]*font-family:\s*'WenKaiMonoLocal'[^}]*ui-monospace[^}]*tabular-nums", css, re.S) is not None,
           ".mono: WenKaiMonoLocal, ui-monospace, tabular-nums")
     for theme, sel in (("light", ':root, [data-theme="light"]'), ("dark", '[data-theme="dark"]')):
