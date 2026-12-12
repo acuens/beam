@@ -1,0 +1,112 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self'; base-uri 'none'; form-action 'none';">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="referrer" content="no-referrer">
+<meta name="color-scheme" content="light dark">
+<meta name="description" content="Acuens beam: files and texts between this computer and a phone on the same network, end-to-end encrypted, no app, no cloud.">
+<title>Acuens beam</title>
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="style.css">
+<script src="app.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="crumbs">
+      <span class="brand">
+        <svg class="brand-mark" viewBox="0 0 64 64" aria-hidden="true">
+          <rect width="64" height="64" rx="14" class="mark-bg"/>
+          <path d="M32 13L15 51h6.6l4-9.2h12.8l4 9.2H49L32 13zm-4.2 23.6L32 26.8l4.2 9.8h-8.4z" class="mark-fg"/>
+          <rect x="28.5" y="44.8" width="7" height="3.2" rx="1.6" class="mark-accent"/>
+        </svg>
+        <span>Acuens</span>
+      </span>
+      <span class="sep">/</span>
+      <span class="here">beam</span>
+    </div>
+    <div class="controls">
+      <span class="badge mono" id="mode-badge">ChaCha20-Poly1305</span>
+      <div class="seg" role="group" aria-label="Language">
+        <button type="button" id="btn-zh">中文</button>
+        <button type="button" id="btn-en">EN</button>
+      </div>
+      <button type="button" class="icon-btn" id="btn-theme">深色</button>
+    </div>
+  </header>
+
+  <main class="sheet">
+    <p class="banner" id="banner" role="status" hidden></p>
+
+    <section class="host" id="host" hidden>
+      <div class="qr-box">
+        <img id="qr" class="qr" alt="" width="296" height="296">
+      </div>
+      <div class="host-side">
+        <h1 class="title" data-t="hostTitle"></h1>
+        <p class="lead" data-t="scanHint"></p>
+        <div class="label" data-t="ipLabel"></div>
+        <div class="pills" id="ips" role="group"></div>
+        <div class="label" data-t="phoneUrl"></div>
+        <code class="mono url" id="phone-url"></code>
+        <div class="label" data-t="inboxLabel"></div>
+        <code class="mono url" id="inbox"></code>
+      </div>
+    </section>
+
+    <section class="hero" id="phone-hero" hidden>
+      <h1 class="title" data-t="phoneTitle"></h1>
+      <p class="lead" data-t="phoneLead"></p>
+    </section>
+
+    <section class="sec" aria-labelledby="h-send">
+      <h2 class="sec-h" id="h-send" data-t="hSend"></h2>
+      <label class="drop" id="drop">
+        <input type="file" id="file" multiple>
+        <span class="drop-main" data-t="dropMain"></span>
+        <span class="drop-sub" data-t="dropSub"></span>
+      </label>
+      <ul class="list" id="transfers"></ul>
+    </section>
+
+    <section class="sec" aria-labelledby="h-text">
+      <h2 class="sec-h" id="h-text" data-t="hText"></h2>
+      <textarea id="text" rows="3" maxlength="1048576" data-tp="textHint"></textarea>
+      <div class="row">
+        <button type="button" class="btn primary" id="send-text" data-t="sendText"></button>
+        <button type="button" class="btn" id="clip-send" data-t="clipSend" hidden></button>
+      </div>
+      <ul class="list msgs" id="msgs"></ul>
+    </section>
+
+    <section class="sec" aria-labelledby="h-out">
+      <h2 class="sec-h" id="h-out" data-t="hOut"></h2>
+      <label class="check" id="direct-wrap">
+        <input type="checkbox" id="direct">
+        <span data-t="directLabel"></span>
+      </label>
+      <p class="empty" id="out-empty" data-t="outEmpty"></p>
+      <ul class="list" id="out"></ul>
+    </section>
+
+    <section class="sec" id="in-sec" aria-labelledby="h-in" hidden>
+      <h2 class="sec-h" id="h-in" data-t="hIn"></h2>
+      <p class="empty" id="in-empty" data-t="inEmpty"></p>
+      <ul class="list" id="in"></ul>
+    </section>
+
+    <section class="sec note" aria-labelledby="h-sec">
+      <h2 class="sec-h" id="h-sec" data-t="hSecurity"></h2>
+      <p data-t="secProtects"></p>
+      <p data-t="secLimits"></p>
+    </section>
+
+    <footer class="foot">
+      <button type="button" class="btn danger" id="stop" data-t="stop" hidden></button>
+      <span class="foot-note" data-t="footNote"></span>
+      <a class="foot-link" href="https://github.com/acuens/beam" rel="noopener noreferrer">github.com/acuens/beam</a>
+    </footer>
+  </main>
+</body>
+</html>

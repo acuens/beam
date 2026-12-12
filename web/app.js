@@ -1,0 +1,891 @@
+// acuens/beam web page: the phone view and the computer's console (with the host
+// token in the URL fragment). Every payload is sealed and opened by beam_crypto.wasm
+// (ChaCha20-Poly1305, pure C, no imports); see docs/PROTOCOL.md.
+'use strict';
+
+const CHUNK = 1048576;
+const DIRECT_MIN = 128 * 1048576;
+const TEXT_MAX = 1048576;
+const P2C = 1, C2P = 2;
+const KIND = { TEXT: 1, UPLOAD: 2, STATE: 3, TICKET: 4 };
+
+const $ = id => document.getElementById(id);
+const enc = new TextEncoder();
+const dec = new TextDecoder();
+
+const COPY = {
+  zh: {
+    themeDark: '深色', themeLight: '浅色',
+    modeAead: 'ChaCha20-Poly1305', modePlain: '明文局域网',
+    hostTitle: '电脑 ↔ 手机，局域网直连',
+    scanHint: '手机连上同一个网络（或让电脑连手机热点），用相机扫码打开，不用装 App。二维码里带着本次会话的密钥，别给不相干的人看。',
+    ipLabel: '本机局域网地址（点一下即切换二维码）',
+    phoneUrl: '手机地址',
+    inboxLabel: '收到的文件保存在',
+    phoneTitle: '在手机和电脑之间直接传',
+    phoneLead: '文件、照片、视频、文字和链接，只走局域网，不经过任何云端。',
+    hSend: '传文件给电脑', hSendHost: '发文件给手机',
+    dropMain: '点这里选择文件', dropMainHost: '把文件拖到这里，或点击选择',
+    dropSub: '可多选：相册原图、视频、文档', dropSubHost: '放进「等待手机下载」列表，手机上点一下就能下载',
+    hText: '文字 / 链接互传',
+    textHint: '输入或粘贴文字、链接、验证码……',
+    sendText: '发送给电脑', sendTextHost: '发送给手机',
+    clipSend: '读取电脑剪贴板发给手机',
+    hOut: '从电脑下载', hOutHost: '等待手机下载',
+    directLabel: '直连极速流（超大文件）：用一次性链接走普通 HTTP 流，不在浏览器内存里解密，内容不加密。超过 128 MB 的文件默认这样下载。',
+    outEmpty: '电脑这边还没有放文件。', outEmptyHost: '还没有文件：拖入文件，或用 beam 文件名 启动。',
+    hIn: '来自手机', inEmpty: '还没有收到文件。',
+    hSecurity: '安全说明',
+    secProtects: '防得住：同一网络里的路人扫描和越权访问（每个请求都要用二维码里的密钥签名，且只能用一次）；被动抓包窃听：文件内容、文件名和文字都经 ChaCha20-Poly1305 端到端加密，密钥只在二维码里，从不经过网络。没有云端、没有账号、不连任何外部网站，停止后不留记录。',
+    secLimits: '防不住：这个网页本身是通过普通 http:// 送到手机上的，同一局域网里能主动篡改流量的人（中间人）可以换掉网页脚本；也防不住已经被攻破的电脑或手机。内容高度敏感时，请让电脑连手机热点直连，或只在信任的私有网络里使用。',
+    plainBanner: '明文模式（--plain）：文件和文字没有加密，同一网络里的人能看到内容。请求仍需密钥签名。',
+    stop: '安全停止服务',
+    footNote: '纯 C99 单文件程序与零导入的 WebAssembly 加密模块，页面不发出任何外部请求。',
+    waiting: '排队中', preparing: '准备中',
+    cancel: '取消', cancelled: '已取消', remove: '移除', download: '下载', again: '再次下载',
+    upDone: '已送达，{n} 块全部通过认证', upDonePlain: '已送达（明文）', upDoneHost: '已加入，等待手机下载',
+    failed: '失败：{e}',
+    dlRun: '解密中', dlDone: '已保存，{n} 块全部通过认证', dlDirect: '直连下载已交给浏览器', dlBig: '大文件：直连',
+    copy: '复制', copied: '已复制', copyFail: '复制失败，请长按文字手动复制',
+    toClip: '写入电脑剪贴板', clipDone: '已写入电脑剪贴板', clipEmpty: '电脑剪贴板里没有文字', noClip: '这台电脑上读不到剪贴板',
+    fromPhone: '手机', fromPc: '电脑',
+    inRecv: '接收中', inOk: '已保存 · SHA-256 {h}…', inFail: '失败，临时文件已删除',
+    noKey: '这个页面要通过扫码（或命令行打印的控制台链接）打开：地址里没有会话密钥。',
+    badKey: '地址里的密钥不完整，请重新扫码。',
+    noWasm: '这个浏览器不支持 WebAssembly，无法进行加密传输。',
+    selftestFail: '加密模块自检失败，已停止。',
+    offline: '连不上电脑：beam 可能已经停止，或者手机换了网络。正在重试……',
+    stopped: 'beam 已停止，会话密钥已抹除。可以关闭这个页面了。',
+    authFail: '密钥不对或已失效（beam 每次启动都会换新密钥），请重新扫码。',
+    stopConfirm: '停止 beam？未完成的传输会被删除，密钥会被抹除。',
+    tooLarge: '文字超过 1 MiB，发不了', sendFail: '发送失败：{e}', tagFail: '数据认证失败，已丢弃', truncated: '数据不完整，已丢弃'
+  },
+  en: {
+    themeDark: 'Dark', themeLight: 'Light',
+    modeAead: 'ChaCha20-Poly1305', modePlain: 'Plain LAN',
+    hostTitle: 'Computer ↔ phone, over the local network',
+    scanHint: 'Put the phone on the same network (or this computer on the phone\'s hotspot) and scan with the camera: no app to install. The QR code carries this session\'s key, so keep it to yourself.',
+    ipLabel: 'Addresses of this computer (tap to switch the QR code)',
+    phoneUrl: 'Phone address',
+    inboxLabel: 'Received files are saved in',
+    phoneTitle: 'Straight between this phone and the computer',
+    phoneLead: 'Files, photos, videos, texts and links, over the local network only, through no cloud.',
+    hSend: 'Send files to the computer', hSendHost: 'Send files to the phone',
+    dropMain: 'Tap to choose files', dropMainHost: 'Drop files here, or click to choose',
+    dropSub: 'Several at once: original photos, videos, documents', dropSubHost: 'They go to "Waiting for the phone"; one tap on the phone downloads them',
+    hText: 'Texts and links',
+    textHint: 'Type or paste a text, a link, a code…',
+    sendText: 'Send to the computer', sendTextHost: 'Send to the phone',
+    clipSend: 'Send this computer\'s clipboard',
+    hOut: 'From the computer', hOutHost: 'Waiting for the phone',
+    directLabel: 'Direct stream (very large files): a one-time link and a plain HTTP stream, not decrypted in the browser\'s memory, not encrypted. Files over 128 MB use it by default.',
+    outEmpty: 'Nothing from the computer yet.', outEmptyHost: 'No files yet: drop some here, or start with beam FILE.',
+    hIn: 'From the phone', inEmpty: 'Nothing received yet.',
+    hSecurity: 'What this protects',
+    secProtects: 'Protects against: people on the same network probing or using this service (every request is signed with the key from the QR code, and works once), and passive sniffing: file contents, file names and texts are end-to-end encrypted with ChaCha20-Poly1305, and the key is only in the QR code, never sent over the network. No cloud, no account, no outside website; nothing is kept after it stops.',
+    secLimits: 'Does not protect against: this page itself reaches the phone over plain http://, so someone on the local network who can actively tamper with traffic (a man in the middle) could replace its script; nor against a computer or phone that is already compromised. For very sensitive content, put the computer on the phone\'s hotspot, or use a private network you trust.',
+    plainBanner: 'Plain mode (--plain): files and texts are NOT encrypted; others on this network can read them. Requests are still signed.',
+    stop: 'Stop beam safely',
+    footNote: 'A single-file pure C99 program and a WebAssembly crypto module with zero imports; this page makes no outside requests.',
+    waiting: 'Waiting', preparing: 'Preparing',
+    cancel: 'Cancel', cancelled: 'Cancelled', remove: 'Remove', download: 'Download', again: 'Download again',
+    upDone: 'Delivered, all {n} chunk(s) authenticated', upDonePlain: 'Delivered (plain)', upDoneHost: 'Added, waiting for the phone',
+    failed: 'Failed: {e}',
+    dlRun: 'Decrypting', dlDone: 'Saved, all {n} chunk(s) authenticated', dlDirect: 'Direct download handed to the browser', dlBig: 'Large file: direct',
+    copy: 'Copy', copied: 'Copied', copyFail: 'Could not copy: long-press the text to copy it',
+    toClip: 'To the computer\'s clipboard', clipDone: 'In the computer\'s clipboard', clipEmpty: 'The clipboard holds no text', noClip: 'No clipboard on this computer',
+    fromPhone: 'Phone', fromPc: 'Computer',
+    inRecv: 'Receiving', inOk: 'Saved · SHA-256 {h}…', inFail: 'Failed, temporary file deleted',
+    noKey: 'Open this page by scanning the QR code (or with the console link the command prints): the session key is missing from the address.',
+    badKey: 'The key in the address is incomplete: scan again.',
+    noWasm: 'This browser has no WebAssembly, so it cannot encrypt.',
+    selftestFail: 'The crypto module failed its self-test; stopped.',
+    offline: 'Cannot reach the computer: beam may have stopped, or the phone changed networks. Retrying…',
+    stopped: 'beam has stopped and wiped the session keys. You can close this page.',
+    authFail: 'Wrong or expired key (beam makes a new one each time it starts): scan again.',
+    stopConfirm: 'Stop beam? Unfinished transfers are deleted and the keys wiped.',
+    tooLarge: 'The text is over 1 MiB', sendFail: 'Not sent: {e}', tagFail: 'Authentication failed, data dropped', truncated: 'Incomplete data, dropped'
+  }
+};
+
+// ---- session: the key travels only in the URL fragment, which is never sent ----
+const frag = new URLSearchParams(location.hash.slice(1));
+const K64 = frag.get('k') || '';
+const H64 = frag.get('host') || '';
+const isHost = H64.length > 0;
+
+function initialState() {
+  const q = new URLSearchParams(location.search);
+  let saved = {};
+  try {
+    saved = { lang: localStorage.getItem('acuens_card_lang'), theme: localStorage.getItem('acuens_card_theme') };
+  } catch (_) { /* storage disabled */ }
+  const navLang = (navigator.language || '').toLowerCase().startsWith('zh') ? 'zh' : 'en';
+  const pick = (v, ok) => ok.includes(v) ? v : null;
+  return {
+    lang: pick(q.get('lang'), ['zh', 'en']) || pick(saved.lang, ['zh', 'en']) || navLang,
+    theme: pick(q.get('theme'), ['light', 'dark']) || pick(saved.theme, ['light', 'dark']) || 'light'
+  };
+}
+const ui = initialState();
+
+function t(key, vars) {
+  const c = COPY[ui.lang];
+  let s = (isHost && c[key + 'Host']) || c[key] || COPY.en[key] || key;
+  if (vars) for (const k of Object.keys(vars)) s = s.split('{' + k + '}').join(String(vars[k]));
+  return s;
+}
+
+function el(tag, cls, text) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text !== undefined && text !== null) e.textContent = text;
+  return e;
+}
+
+function button(label, cls, onClick) {
+  const b = el('button', cls || 'btn small', label);
+  b.type = 'button';
+  b.addEventListener('click', onClick);
+  return b;
+}
+
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+function fmtSize(n) {
+  const u = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let i = 0;
+  while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
+  return (i ? n.toFixed(1) : String(n)) + ' ' + u[i];
+}
+
+function speedText(done, total, t0) {
+  const s = Math.max((performance.now() - t0) / 1000, 0.001);
+  return `${fmtSize(done)} / ${fmtSize(total)} · ${fmtSize(Math.round(done / s))}/s`;
+}
+
+// ---- base64url, hex, randomness ----
+function b64url(bytes) {
+  let s = '';
+  for (const b of bytes) s += String.fromCharCode(b);
+  return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function b64urlDecode(s) {
+  if (!/^[A-Za-z0-9_-]*$/.test(s)) return null;
+  try {
+    const bin = atob(s.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((s.length + 3) % 4));
+    return Uint8Array.from(bin, c => c.charCodeAt(0));
+  } catch (_) {
+    return null;
+  }
+}
+
+function randHex(n) {
+  return Array.from(crypto.getRandomValues(new Uint8Array(n)), b => b.toString(16).padStart(2, '0')).join('');
+}
+
+function hexBytes(h) {
+  const out = new Uint8Array(h.length / 2);
+  for (let i = 0; i < out.length; i++) out[i] = parseInt(h.substr(2 * i, 2), 16);
+  return out;
+}
+
+// ---- beam_crypto.wasm ----
+let w = null;
+const mem = () => new Uint8Array(w.memory.buffer);
+const io = () => w.beam_wasm_io();
+let mode = 'aead';
+let clockOffset = 0;
+let stopped = false;
+
+function sealMsg(kind, bytes) {
+  if (mode === 'plain') return bytes;
+  const p = io(), m = mem();
+  m.set(crypto.getRandomValues(new Uint8Array(12)), p);
+  m.set(bytes, p + 12);
+  const n = w.beam_wasm_seal_msg(P2C, kind, bytes.length);
+  if (n < 0) throw new Error('seal');
+  return mem().slice(p, p + n);
+}
+
+function openMsg(kind, bytes) {
+  if (mode === 'plain') return bytes;
+  const p = io();
+  mem().set(bytes, p);
+  const n = w.beam_wasm_open_msg(C2P, kind, bytes.length);
+  if (n < 0) throw new Error(t('tagFail'));
+  return mem().slice(p + 12, p + 12 + n);
+}
+
+// X-Beam-Auth = HMAC-SHA256(k_auth, method "\n" target "\n" nonce), nonce = server time "-" 64 random bits
+function authHeaders(method, target) {
+  const nonce = Math.round(Date.now() + clockOffset) + '-' + randHex(8);
+  const s = enc.encode(method + '\n' + target + '\n' + nonce);
+  const p = io();
+  mem().set(s, p);
+  if (w.beam_wasm_auth(s.length) !== 32) throw new Error('auth');
+  const h = { 'X-Beam-Nonce': nonce, 'X-Beam-Auth': b64url(mem().slice(p, p + 32)) };
+  if (isHost) h['X-Beam-Host'] = H64;
+  return h;
+}
+
+async function syncClock() {
+  const t0 = Date.now();
+  const r = await fetch('/api/hello', { cache: 'no-store' });
+  const j = await r.json();
+  clockOffset = j.now - (t0 + Date.now()) / 2;
+  mode = j.mode === 'plain' ? 'plain' : 'aead';
+}
+
+async function api(method, target, body, extra) {
+  for (let attempt = 0; ; attempt++) {
+    const headers = Object.assign(authHeaders(method, target), extra || {});
+    const r = await fetch(target, { method, headers, body, cache: 'no-store' });
+    if (r.status === 401 && attempt === 0) {
+      const e = await r.clone().json().catch(() => ({}));
+      if (e.err === 'clock' || e.err === 'replay') {
+        await syncClock();
+        continue;
+      }
+    }
+    return r;
+  }
+}
+
+async function errOf(r) {
+  try {
+    const j = await r.json();
+    return j.err || String(r.status);
+  } catch (_) {
+    return String(r.status);
+  }
+}
+
+// POST with upload progress (XMLHttpRequest), one retry after a clock resync.
+function xhrPost(target, body, onProgress, holder, extra) {
+  const once = () => new Promise((resolve, reject) => {
+    const x = new XMLHttpRequest();
+    if (holder) holder.xhr = x;
+    x.open('POST', target);
+    const h = Object.assign(authHeaders('POST', target), extra || {});
+    for (const k of Object.keys(h)) x.setRequestHeader(k, h[k]);
+    if (onProgress) x.upload.addEventListener('progress', e => onProgress(e.loaded));
+    x.addEventListener('load', () => resolve({ status: x.status, text: x.responseText }));
+    x.addEventListener('error', () => reject(new Error('network')));
+    x.addEventListener('abort', () => reject(new Error(t('cancelled'))));
+    x.send(body);
+  });
+  return once().then(async res => {
+    if (res.status === 401 && /"(clock|replay)"/.test(res.text)) {
+      await syncClock();
+      return once();
+    }
+    return res;
+  });
+}
+
+const errText = res => {
+  try { return JSON.parse(res.text).err || String(res.status); } catch (_) { return String(res.status); }
+};
+
+// ---- banner ----
+let bannerKind = null;
+let flashTimer = 0;
+function banner(text, kind, cls) {
+  const b = $('banner');
+  bannerKind = text ? kind || 'error' : null;
+  b.hidden = !text;
+  b.textContent = text || '';
+  b.className = 'banner' + (cls ? ' ' + cls : '');
+}
+
+function flash(text) {
+  if (bannerKind && bannerKind !== 'flash') return;
+  banner(text, 'flash', 'info');
+  clearTimeout(flashTimer);
+  flashTimer = setTimeout(() => { if (bannerKind === 'flash') banner(null); }, 4000);
+}
+
+// ---- language and theme, shared with acuens.github.io ----
+function renderChrome() {
+  document.documentElement.lang = ui.lang === 'zh' ? 'zh-CN' : 'en';
+  document.documentElement.setAttribute('data-theme', ui.theme);
+  for (const e of document.querySelectorAll('[data-t]')) e.textContent = t(e.dataset.t);
+  for (const e of document.querySelectorAll('[data-tp]')) e.placeholder = t(e.dataset.tp);
+  $('btn-zh').classList.toggle('active', ui.lang === 'zh');
+  $('btn-en').classList.toggle('active', ui.lang === 'en');
+  $('btn-theme').textContent = ui.theme === 'light' ? t('themeDark') : t('themeLight');
+  try {
+    localStorage.setItem('acuens_card_lang', ui.lang);
+    localStorage.setItem('acuens_card_theme', ui.theme);
+  } catch (_) { /* storage disabled */ }
+  renderBadge();
+  renderMsgs();
+  renderOut(true);
+  for (const it of transfers) {
+    if (it.status) it.meta.textContent = it.status();
+    if (it.btn.isConnected) it.btn.textContent = t('cancel');
+  }
+  renderIn();
+  if (isHost) renderIps();
+}
+
+function renderBadge() {
+  const b = $('mode-badge');
+  b.textContent = mode === 'plain' ? t('modePlain') : t('modeAead');
+  b.classList.toggle('plain', mode === 'plain');
+  if (mode === 'plain' && w && !stopped && (!bannerKind || bannerKind === 'plain')) banner(t('plainBanner'), 'plain');
+}
+
+// ---- sending files: phone to computer (encrypted), console to the outgoing list ----
+const queue = [];
+const transfers = [];
+let pumping = false;
+
+// Status lines are functions, so that a change of language rewrites them.
+function setStatus(it, fn) {
+  it.status = fn;
+  it.meta.textContent = fn();
+}
+
+function transferItem(name, size) {
+  const it = { size, cancelled: false, xhr: null, stream: 0 };
+  it.li = el('li', 'item');
+  it.bar = el('div', 'bar');
+  const top = el('div', 'item-top');
+  top.append(el('span', 'item-name', name));
+  it.btn = button(t('cancel'), 'btn small', () => {
+    it.cancelled = true;
+    if (it.xhr) it.xhr.abort();
+  });
+  top.append(it.btn);
+  it.meta = el('div', 'item-meta mono');
+  setStatus(it, () => `${fmtSize(size)} · ${t('waiting')}`);
+  it.li.append(it.bar, top, it.meta);
+  $('transfers').prepend(it.li);
+  transfers.push(it);
+  return it;
+}
+
+function progress(it, done, t0) {
+  it.bar.style.width = (it.size ? Math.min(100, done * 100 / it.size) : 100).toFixed(1) + '%';
+  it.status = null;
+  it.meta.textContent = speedText(done, it.size, t0);
+}
+
+function finish(it, fn, ok) {
+  it.btn.remove();
+  setStatus(it, fn);
+  it.meta.className = 'item-meta mono ' + (ok ? 'ok' : 'bad');
+  if (ok) it.bar.style.width = '100%';
+  else it.bar.style.width = '0';
+}
+
+function enqueue(files) {
+  if (!w || stopped) return;
+  for (const f of files) queue.push({ file: f, it: transferItem(f.name, f.size) });
+  pump();
+}
+
+async function pump() {
+  if (pumping) return;
+  pumping = true;
+  while (queue.length && !stopped) {
+    const { file, it } = queue.shift();
+    if (it.cancelled) {
+      finish(it, () => t('cancelled'), false);
+      continue;
+    }
+    try {
+      if (isHost) await hostAdd(file, it);
+      else await upload(file, it);
+    } catch (e) {
+      finish(it, () => it.cancelled ? t('cancelled') : t('failed', { e: e.message }), false);
+      if (it.stream) api('POST', `/api/up/${it.stream}/cancel`).catch(() => {});
+    }
+  }
+  pumping = false;
+}
+
+async function upload(file, it) {
+  const name = enc.encode(file.name);
+  const meta = new Uint8Array(12 + name.length);
+  const dv = new DataView(meta.buffer);
+  dv.setUint32(0, file.size % 4294967296, true);
+  dv.setUint32(4, Math.floor(file.size / 4294967296), true);
+  const salt = crypto.getRandomValues(new Uint8Array(4));
+  meta.set(salt, 8);
+  meta.set(name, 12);
+  const saltU32 = new DataView(salt.buffer).getUint32(0, true);
+  setStatus(it, () => `${fmtSize(file.size)} · ${t('preparing')}`);
+  const r = await api('POST', '/api/up', sealMsg(KIND.UPLOAD, meta));
+  if (!r.ok) throw new Error(await errOf(r));
+  const { stream, chunks } = await r.json();
+  it.stream = stream;
+  const t0 = performance.now();
+  let sent = 0;
+  // Reads and seals chunk i (1 MiB at most): memory stays bounded whatever the file size.
+  const prepare = async i => {
+    const start = i * CHUNK;
+    const plain = new Uint8Array(await file.slice(start, Math.min(file.size, start + CHUNK)).arrayBuffer());
+    if (mode === 'plain') return plain;
+    const p = io();
+    mem().set(plain, p);
+    const n = w.beam_wasm_seal_chunk(P2C, stream, i, i === chunks - 1 ? 1 : 0, saltU32, plain.length);
+    if (n < 0) throw new Error('seal');
+    const body = new Uint8Array(4 + n);
+    new DataView(body.buffer).setUint32(0, plain.length, true);
+    body.set(mem().subarray(p, p + n), 4);
+    plain.fill(0);
+    return body;
+  };
+  let next = prepare(0);
+  for (let i = 0; i < chunks; i++) {
+    const body = await next;
+    if (it.cancelled) throw new Error(t('cancelled'));
+    next = i + 1 < chunks ? prepare(i + 1) : null;
+    if (next) next.catch(() => {});
+    const plainLen = mode === 'plain' ? body.length : body.length - 20;
+    const res = await xhrPost(`/api/up/${stream}/${i}`, body,
+      loaded => progress(it, sent + loaded * plainLen / Math.max(body.length, 1), t0), it);
+    if (res.status !== 200) throw new Error(errText(res));
+    sent += plainLen;
+    progress(it, sent, t0);
+  }
+  it.stream = 0;
+  finish(it, () => `${fmtSize(file.size)} · ${mode === 'plain' ? t('upDonePlain') : t('upDone', { n: chunks })}`, true);
+}
+
+async function hostAdd(file, it) {
+  const t0 = performance.now();
+  const res = await xhrPost('/api/host/add', file, loaded => progress(it, loaded, t0), it,
+    { 'X-Beam-Name': encodeURIComponent(file.name) });
+  if (res.status !== 200) throw new Error(errText(res));
+  finish(it, () => `${fmtSize(file.size)} · ${t('upDone')}`, true);
+}
+
+// ---- downloads: computer to phone ----
+let outFiles = [];
+const dls = new Map(); // file id -> { busy, text, ok, bad }
+const outMeta = new Map();
+let outSig = '';
+
+function saveBlob(blob, name) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = name;
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
+}
+
+async function aeadDownload(f, st) {
+  const r = await api('GET', `/api/dl/${f.id}`);
+  if (!r.ok) throw new Error(await errOf(r));
+  const sid = Number(r.headers.get('X-Beam-Stream'));
+  const salt = hexBytes(r.headers.get('X-Beam-Salt') || '');
+  const size = Number(r.headers.get('X-Beam-Size'));
+  if (salt.length !== 4 || !Number.isSafeInteger(size)) throw new Error('header');
+  const saltU32 = new DataView(salt.buffer).getUint32(0, true);
+  const chunks = Math.max(1, Math.ceil(size / CHUNK));
+  const reader = r.body.getReader();
+  const parts = [];
+  const t0 = performance.now();
+  let acc = new Uint8Array(CHUNK + 20 + 65536), have = 0, idx = 0, got = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (have + value.length > acc.length) {
+      const bigger = new Uint8Array(Math.max(acc.length * 2, have + value.length));
+      bigger.set(acc.subarray(0, have));
+      acc = bigger;
+    }
+    acc.set(value, have);
+    have += value.length;
+    // frames: u32le(plain_len) || ciphertext || tag; each one is opened as soon as it is complete
+    while (have >= 4) {
+      const plen = acc[0] | acc[1] << 8 | acc[2] << 16 | acc[3] * 16777216;
+      if (plen > CHUNK || idx >= chunks) throw new Error(t('truncated'));
+      const need = 4 + plen + 16;
+      if (have < need) break;
+      const p = io();
+      mem().set(acc.subarray(4, need), p);
+      if (w.beam_wasm_open_chunk(C2P, sid, idx, idx === chunks - 1 ? 1 : 0, saltU32, plen + 16) !== plen) {
+        reader.cancel().catch(() => {});
+        throw new Error(t('tagFail'));
+      }
+      parts.push(mem().slice(p, p + plen));
+      idx++;
+      got += plen;
+      acc.copyWithin(0, need, have);
+      have -= need;
+      st.text = () => `${t('dlRun')} · ${speedText(got, size, t0)}`;
+      renderOutStates();
+    }
+  }
+  if (idx !== chunks || have !== 0 || got !== size) throw new Error(t('truncated'));
+  saveBlob(new Blob(parts, { type: 'application/octet-stream' }), f.name);
+  return chunks;
+}
+
+async function directDownload(f) {
+  const r = await api('POST', `/api/dl/${f.id}/ticket`);
+  if (!r.ok) throw new Error(await errOf(r));
+  const tok = dec.decode(openMsg(KIND.TICKET, new Uint8Array(await r.arrayBuffer())));
+  if (!/^[0-9a-f]{32}$/.test(tok)) throw new Error('ticket');
+  const a = document.createElement('a');
+  a.href = `/d/${tok}/${encodeURIComponent(f.name)}`;
+  a.download = f.name;
+  document.body.append(a);
+  a.click();
+  a.remove();
+}
+
+async function download(f) {
+  const old = dls.get(f.id);
+  if (old && old.busy) return;
+  const st = { busy: true, text: () => t('dlRun') };
+  dls.set(f.id, st);
+  renderOutStates();
+  try {
+    if (mode === 'plain' || $('direct').checked || f.size > DIRECT_MIN) {
+      await directDownload(f);
+      st.text = () => t('dlDirect');
+    } else {
+      const n = await aeadDownload(f, st);
+      st.text = () => `${fmtSize(f.size)} · ${t('dlDone', { n })}`;
+      st.ok = true;
+    }
+  } catch (e) {
+    st.text = () => t('failed', { e: e.message });
+    st.bad = true;
+  }
+  st.busy = false;
+  renderOutStates();
+}
+
+function renderOut(force) {
+  const sig = JSON.stringify(outFiles) + ui.lang;
+  if (!force && sig === outSig) return;
+  outSig = sig;
+  const ul = $('out');
+  ul.textContent = '';
+  outMeta.clear();
+  $('out-empty').hidden = outFiles.length > 0;
+  for (const f of outFiles) {
+    const li = el('li', 'item');
+    const top = el('div', 'item-top');
+    top.append(el('span', 'item-name', f.name));
+    if (isHost) {
+      top.append(button(t('remove'), 'btn small', () => api('POST', `/api/host/del/${f.id}`).catch(() => {})));
+    } else {
+      top.append(button(t('download'), 'btn small primary', () => download(f)));
+    }
+    const meta = el('div', 'item-meta mono', fmtSize(f.size) + (!isHost && f.size > DIRECT_MIN ? ' · ' + t('dlBig') : ''));
+    outMeta.set(f.id, { meta, base: meta.textContent });
+    li.append(top, meta);
+    ul.append(li);
+  }
+  renderOutStates();
+}
+
+function renderOutStates() {
+  for (const [id, m] of outMeta) {
+    const st = dls.get(id);
+    m.meta.textContent = st ? st.text() : m.base;
+    m.meta.className = 'item-meta mono' + (st && st.ok ? ' ok' : st && st.bad ? ' bad' : '');
+  }
+}
+
+// ---- received files (console) ----
+let inFiles = [];
+function renderIn() {
+  if (!isHost) return;
+  const ul = $('in');
+  ul.textContent = '';
+  $('in-empty').hidden = inFiles.length > 0;
+  for (const f of [...inFiles].reverse()) {
+    const li = el('li', 'item');
+    const bar = el('div', 'bar');
+    const top = el('div', 'item-top');
+    top.append(el('span', 'item-name', f.name));
+    let text, cls = 'item-meta mono';
+    if (f.st === 'ok') {
+      text = `${fmtSize(f.size)} · ${t('inOk', { h: f.sha.slice(0, 16) })}`;
+      cls += ' ok';
+    } else if (f.st === 'fail') {
+      text = t('inFail');
+      cls += ' bad';
+    } else {
+      text = `${t('inRecv')} · ${fmtSize(f.got)} / ${fmtSize(f.size)}`;
+      bar.style.width = (f.size ? f.got * 100 / f.size : 0).toFixed(1) + '%';
+    }
+    li.append(bar, top, el('div', cls, text));
+    ul.append(li);
+  }
+}
+
+// ---- texts ----
+let msgs = [];
+async function copyText(text) {
+  try {
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch (_) { /* fall back below */ }
+  // http:// on the LAN is not a secure context: the older selection + execCommand path
+  const ta = el('textarea', 'offscreen');
+  ta.value = text;
+  ta.setAttribute('readonly', '');
+  document.body.append(ta);
+  ta.select();
+  ta.setSelectionRange(0, text.length);
+  let ok = false;
+  try { ok = document.execCommand('copy'); } catch (_) { ok = false; }
+  ta.value = ''; // do not leave the text in a detached node
+  ta.remove();
+  return ok;
+}
+
+function renderMsgs() {
+  const ul = $('msgs');
+  ul.textContent = '';
+  for (const m of [...msgs].reverse()) {
+    const li = el('li', 'item');
+    const head = el('div', 'msg-head');
+    head.append(el('span', 'who', m.from === 'pc' ? t('fromPc') : t('fromPhone')));
+    head.append(el('span', 'mono', new Date(m.t).toLocaleTimeString(ui.lang === 'zh' ? 'zh-CN' : 'en', { hour: '2-digit', minute: '2-digit' })));
+    const acts = el('span', 'acts');
+    acts.append(button(t('copy'), 'btn small', async () => flash((await copyText(m.text)) ? t('copied') : t('copyFail'))));
+    if (isHost) {
+      acts.append(button(t('toClip'), 'btn small', async () => {
+        const r = await api('POST', `/api/host/clip/set/${m.id}`).catch(() => null);
+        flash(r && r.ok ? t('clipDone') : t('noClip'));
+      }));
+    }
+    head.append(acts);
+    li.append(head, el('div', 'msg-text', m.text));
+    ul.append(li);
+  }
+}
+
+async function sendText() {
+  const ta = $('text');
+  const v = ta.value;
+  if (!v.trim() || !w || stopped) return;
+  const b = enc.encode(v);
+  if (b.length > TEXT_MAX) {
+    flash(t('tooLarge'));
+    return;
+  }
+  $('send-text').disabled = true;
+  try {
+    const r = await api('POST', '/api/msg', sealMsg(KIND.TEXT, b));
+    if (!r.ok) throw new Error(await errOf(r));
+    ta.value = '';
+  } catch (e) {
+    flash(t('sendFail', { e: e.message }));
+  }
+  $('send-text').disabled = false;
+}
+
+// ---- state: long polling ----
+let ver = 0, lastMsg = 0;
+
+function apply(s) {
+  ver = s.ver;
+  const m = s.mode === 'plain' ? 'plain' : 'aead';
+  if (m !== mode) {
+    mode = m;
+    renderBadge();
+  }
+  let changed = false;
+  for (const x of s.msgs) {
+    if (x.id > lastMsg) {
+      msgs.push(x);
+      lastMsg = x.id;
+      changed = true;
+    }
+  }
+  if (msgs.length > 50) msgs = msgs.slice(-50);
+  if (changed) renderMsgs();
+  outFiles = s.out;
+  renderOut(false);
+  if (isHost) {
+    inFiles = s.in || [];
+    renderIn();
+  }
+}
+
+async function poll() {
+  let fails = 0;
+  while (!stopped) {
+    try {
+      const r = await api('GET', `/api/state?v=${ver}&m=${lastMsg}`);
+      if (r.status === 401 || r.status === 403) {
+        banner(t('authFail'), 'auth');
+        return;
+      }
+      if (!r.ok) throw new Error(String(r.status));
+      apply(JSON.parse(dec.decode(openMsg(KIND.STATE, new Uint8Array(await r.arrayBuffer())))));
+      if (fails && bannerKind === 'offline') banner(null);
+      if (mode === 'plain') renderBadge();
+      fails = 0;
+    } catch (e) {
+      if (stopped) return;
+      fails++;
+      if (fails >= 2) banner(t('offline'), 'offline');
+      await sleep(Math.min(5000, 400 * fails));
+      if (fails % 3 === 0) await syncClock().catch(() => {});
+    }
+  }
+}
+
+// ---- console: addresses, QR code, clipboard, stop ----
+let info = null, currentIp = '', qrUrl = '';
+
+function renderIps() {
+  if (!info) return;
+  const box = $('ips');
+  box.textContent = '';
+  const ips = info.ips.length ? info.ips : [{ ip: info.ip, name: 'localhost', virt: 0 }];
+  for (const x of ips) {
+    const b = el('button', 'pill mono' + (x.ip === currentIp ? ' active' : ''));
+    b.type = 'button';
+    b.append(document.createTextNode(x.ip), el('span', 'pill-name', x.name));
+    b.addEventListener('click', () => showQr(x.ip));
+    box.append(b);
+  }
+}
+
+async function showQr(ip) {
+  const r = await api('GET', '/api/host/qr.svg?ip=' + ip);
+  if (!r.ok) return;
+  const blob = await r.blob();
+  if (qrUrl) URL.revokeObjectURL(qrUrl);
+  qrUrl = URL.createObjectURL(blob);
+  $('qr').src = qrUrl;
+  $('qr').alt = 'QR: http://' + ip + ':' + info.port + '/';
+  currentIp = ip;
+  $('phone-url').textContent = `http://${ip}:${info.port}/#k=${K64}`;
+  renderIps();
+}
+
+async function initHost() {
+  $('host').hidden = false;
+  $('in-sec').hidden = false;
+  $('stop').hidden = false;
+  $('clip-send').hidden = false;
+  $('direct-wrap').hidden = true;
+  const r = await api('GET', '/api/host/info');
+  if (!r.ok) throw new Error(r.status === 403 ? 'host' : String(r.status));
+  info = await r.json();
+  $('inbox').textContent = info.inbox;
+  await showQr(info.ip);
+  $('clip-send').addEventListener('click', async () => {
+    const res = await api('POST', '/api/host/clip/send').catch(() => null);
+    if (!res || !res.ok) flash(res && res.status === 404 ? t('clipEmpty') : t('noClip'));
+  });
+  $('stop').addEventListener('click', async () => {
+    if (!window.confirm(t('stopConfirm'))) return;
+    await api('POST', '/api/host/stop').catch(() => {});
+    shutdown();
+  });
+}
+
+function shutdown() {
+  stopped = true;
+  if (w) w.beam_wasm_wipe();
+  if (qrUrl) URL.revokeObjectURL(qrUrl);
+  $('qr').removeAttribute('src');
+  for (const id of ['file', 'text', 'send-text', 'clip-send', 'stop']) $(id).disabled = true;
+  banner(t('stopped'), 'stopped', 'info');
+}
+
+// ---- start ----
+function bindUi() {
+  $('btn-zh').addEventListener('click', () => { ui.lang = 'zh'; renderChrome(); });
+  $('btn-en').addEventListener('click', () => { ui.lang = 'en'; renderChrome(); });
+  $('btn-theme').addEventListener('click', () => { ui.theme = ui.theme === 'light' ? 'dark' : 'light'; renderChrome(); });
+  $('file').addEventListener('change', e => {
+    enqueue(Array.from(e.target.files || []));
+    e.target.value = '';
+  });
+  $('send-text').addEventListener('click', sendText);
+  $('text').addEventListener('keydown', e => {
+    if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+      e.preventDefault();
+      sendText();
+    }
+  });
+  const hasFiles = e => e.dataTransfer && Array.from(e.dataTransfer.types || []).includes('Files');
+  document.addEventListener('dragover', e => {
+    if (!hasFiles(e)) return;
+    e.preventDefault();
+    document.body.classList.add('dragging');
+  });
+  document.addEventListener('dragleave', e => {
+    if (!e.relatedTarget) document.body.classList.remove('dragging');
+  });
+  document.addEventListener('drop', e => {
+    if (!hasFiles(e)) return;
+    e.preventDefault();
+    document.body.classList.remove('dragging');
+    enqueue(Array.from(e.dataTransfer.files || []));
+  });
+}
+
+async function main() {
+  bindUi();
+  $('phone-hero').hidden = isHost;
+  renderChrome();
+  if (!K64) {
+    banner(t('noKey'), 'fatal');
+    return;
+  }
+  const key = b64urlDecode(K64);
+  if (!key || key.length !== 32 || (isHost && (b64urlDecode(H64) || []).length !== 16)) {
+    banner(t('badKey'), 'fatal');
+    return;
+  }
+  if (typeof WebAssembly !== 'object') {
+    banner(t('noWasm'), 'fatal');
+    return;
+  }
+  try {
+    const bytes = await (await fetch('beam_crypto.wasm', { cache: 'no-store' })).arrayBuffer();
+    const { instance } = await WebAssembly.instantiate(bytes, {});
+    w = instance.exports;
+  } catch (e) {
+    banner(t('noWasm') + ' (' + e.message + ')', 'fatal');
+    return;
+  }
+  if (w.beam_wasm_selftest() !== 0) {
+    banner(t('selftestFail'), 'fatal');
+    return;
+  }
+  mem().set(key, w.beam_wasm_key());
+  w.beam_wasm_init();
+  key.fill(0);
+  try {
+    await syncClock();
+  } catch (_) {
+    banner(t('offline'), 'offline');
+  }
+  renderBadge();
+  if (isHost) {
+    try {
+      await initHost();
+    } catch (e) {
+      banner(t('authFail'), 'auth');
+      return;
+    }
+  }
+  poll();
+}
+
+main();

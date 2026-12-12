@@ -1,0 +1,114 @@
+name: CI
+
+# Runs only when started by hand (Actions > CI > Run workflow, or
+# `gh workflow run ci.yml --ref main`). Pushes, pull requests and tags start
+# nothing, so no run uses minutes unasked.
+#
+# Linux: the WASM module, the program, the C unit tests, test/e2e_test.py (the
+# Python reference, the WASM module in Node.js, a real beam on the loopback) and
+# every audit gate. With all_platforms, the same program is also built, tested and
+# audited on macOS and Windows, embedding the WASM module built on Linux
+# (gh workflow run ci.yml -f all_platforms=true).
+on:
+  workflow_dispatch:
+    inputs:
+      all_platforms:
+        description: Also build, test and audit the program on macOS and Windows
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    name: Linux (WASM, program, tests, audit)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: clang and lld (installed only if missing)
+        run: |
+          if ! command -v clang >/dev/null || ! { command -v wasm-ld >/dev/null || ls /usr/lib/llvm-*/bin/wasm-ld >/dev/null 2>&1; }; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq --no-install-recommends clang lld
+          fi
+          clang --version | head -n 1
+          node --version
+          python3 --version
+
+      - name: Build beam_crypto.wasm and pack the web page
+        run: ./build.sh wasm
+
+      - name: Build the program
+        run: ./build.sh cli
+
+      - name: Tests (C unit tests, e2e with the Python reference, WASM in Node.js, live server)
+        env:
+          JS: node
+          REQUIRE_JS: 1
+        run: ./build.sh test
+
+      - name: Audit (WASM, program, web page, privacy)
+        env:
+          JS: node
+        run: ./build.sh audit
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ inputs.all_platforms }}
+        with:
+          name: wasm
+          path: build/beam_crypto.wasm
+          if-no-files-found: error
+          retention-days: 1
+
+  other:
+    name: Program on ${{ matrix.os }}
+    needs: linux
+    if: ${{ inputs.all_platforms }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: wasm
+          path: build
+
+      # The runner's MSYS2 provides a native MinGW-w64 gcc (UCRT) and objdump.
+      - name: MinGW-w64 gcc (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          C:\msys64\usr\bin\pacman.exe -Sy --noconfirm --needed mingw-w64-ucrt-x86_64-gcc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "C:\msys64\ucrt64\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Build the program
+        run: ./build.sh cli
+
+      - name: Tests (C unit tests, e2e with the WASM module in Node.js, live server)
+        env:
+          JS: node
+          REQUIRE_JS: 1
+        run: ./build.sh test
+
+      - name: Audit the program (libraries, hardening, size, --selftest)
+        run: ./build.sh audit cli

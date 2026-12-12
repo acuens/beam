@@ -1,0 +1,226 @@
+# beam protocol, version 1
+
+This is the wire format between a beam hub (the `beam` program on a computer) and
+its clients: the web page it serves to phones, the same page as the computer's
+console, and any future native client (a Phase 2 Android share target is meant to
+reuse it unchanged). The reference implementations are `src/core/beam_crypto.c`,
+`src/net/server.c`, `web/app.js` and, independently, `test/beam_ref.py`.
+
+All integers are little-endian unless stated otherwise. `||` is concatenation.
+
+## 1. Session keys
+
+At start the hub draws, from the operating system's CSPRNG (`getrandom(2)` with a
+`/dev/urandom` fallback, `arc4random_buf`, `BCryptGenRandom`):
+
+- `K`, 32 bytes: the session master key;
+- `H`, 16 bytes: the console token, for calls that only the computer itself may make.
+
+Both live only in memory and are wiped on exit. They reach clients only in the
+fragment of a URL, which browsers never send over the network (RFC 3986, section 3.5):
+
+```
+phone:    http://<lan-ip>:<port>/#k=<base64url(K)>
+console:  http://127.0.0.1:<port>/#k=<base64url(K)>&host=<base64url(H)>
+```
+
+base64url is RFC 4648 section 5 without padding. The phone URL is shown as a QR
+code; the console URL is printed in the terminal and opened by `--open`.
+
+Four keys are derived with HKDF-SHA256 (RFC 5869). `K` is 32 uniformly random bytes,
+so it is used directly as the pseudorandom key of HKDF-Expand:
+
+```
+k_auth = HKDF-Expand(K, "acuens-beam-v1|auth", 32)   request authentication
+k_p2c  = HKDF-Expand(K, "acuens-beam-v1|p2c", 32)    file chunks, client to computer
+k_c2p  = HKDF-Expand(K, "acuens-beam-v1|c2p", 32)    file chunks, computer to client
+k_msg  = HKDF-Expand(K, "acuens-beam-v1|msg", 32)    texts and metadata, both ways
+```
+
+## 2. Request authentication
+
+Every request under `/api/` except `GET /api/hello` carries:
+
+```
+X-Beam-Nonce: <t>-<r>
+X-Beam-Auth:  base64url(HMAC-SHA256(k_auth, method || "\n" || target || "\n" || nonce))
+```
+
+- `t`: the hub's clock in milliseconds, 1 to 15 decimal digits. Clients learn the
+  hub's clock from `GET /api/hello` (`{"v":1,"now":<ms>,"mode":"aead"|"plain","chunk":1048576}`)
+  and keep the offset to their own clock.
+- `r`: 16 lower-case hex digits (64 random bits).
+- `target`: the request target exactly as on the request line, path and query.
+- The tag is the full 32 bytes (43 base64url characters).
+
+The hub checks the tag first (constant-time comparison), then that `t` is within
+90 seconds of its clock, then that the pair `(t, r)` was not accepted before (a cache
+of 16,384 entries, each kept for twice the window). Answers:
+
+| Status | Body | Meaning |
+| --- | --- | --- |
+| 401 | `{"err":"auth"}` | no or wrong tag (also: wrong key) |
+| 401 | `{"err":"clock"}` | valid tag, `t` outside the window: fetch `/api/hello` and retry |
+| 401 | `{"err":"replay"}` | valid tag, nonce already used |
+| 503 | `{"err":"busy"}` | replay cache full of live entries |
+
+### Console calls
+
+Paths under `/api/host/` additionally require all of:
+
+- the TCP peer is `127.0.0.1`;
+- the `Host` header is `127.0.0.1:<port>` or `localhost:<port>` (no DNS rebinding);
+- `X-Beam-Host: base64url(H)`.
+
+A request that carries `X-Beam-Host` and fails any of these is refused with
+`403 {"err":"host"}`, whatever its path. Messages sent with a valid console token
+are marked as coming from the computer.
+
+## 3. Message envelopes
+
+Texts, upload metadata, the state document and download tickets travel in envelopes
+sealed with ChaCha20-Poly1305 (RFC 8439, section 2.8) under `k_msg`:
+
+```
+envelope = nonce[12] || ciphertext || tag[16]       (28 bytes of overhead)
+aad      = u8(dir) || u8(kind)
+```
+
+The sender draws the 12-byte nonce at random for each envelope (the hub from its
+CSPRNG, the page from `crypto.getRandomValues`).
+
+| `dir` | |
+| --- | --- |
+| 1 | client to computer (`P2C`) |
+| 2 | computer to client (`C2P`) |
+
+| `kind` | content |
+| --- | --- |
+| 1 | a text message, UTF-8 |
+| 2 | upload metadata: `u64(size) || salt[4] || file name (UTF-8)` |
+| 3 | the state document, JSON |
+| 4 | a direct-download token, 32 hex digits |
+
+`dir` stops reflection (an envelope from the hub sent back to it is refused), `kind`
+stops an envelope of one purpose being used for another.
+
+In `--plain` mode the envelope is the payload itself; `/api/hello` and the state
+document say `"mode":"plain"`. Requests are still authenticated as in section 2.
+
+## 4. Chunked AEAD streams (files)
+
+A file of `size` bytes is cut into chunks of 1 MiB (1,048,576 bytes); the last one may
+be shorter, and an empty file is one empty chunk, so a file has
+`n = max(1, ceil(size / 1 MiB))` chunks. Chunk `i` is sealed with ChaCha20-Poly1305:
+
+```
+key   = k_p2c (dir 1) or k_c2p (dir 2)
+nonce = salt[4] || u32(stream) || u32(i)
+aad   = u8(dir) || u32(stream) || u32(i) || u8(i == n - 1)
+frame = u32(plain_len) || ciphertext[plain_len] || tag[16]
+```
+
+- `stream` is assigned by the hub, never reused in a session for a direction: uploads
+  get `1, 2, 3...` in direction 1, downloads get `1, 2, 3...` in direction 2 (a new
+  stream for every download, even of the same file). With the stream id in the nonce,
+  a nonce never repeats under a key; the random `salt` (chosen by the sender) adds
+  margin.
+- The AAD binds each chunk to its direction, stream, position and finality: a chunk
+  moved, removed, replayed into another stream, sent back the other way, or a stream
+  cut short (an earlier chunk presented as the last) fails authentication.
+- The whole stream of a file is `size + 20 n` bytes.
+
+Memory stays bounded: each side holds one chunk (about 1 MiB) at a time.
+
+## 5. Endpoints
+
+| Method and path | Auth | Request body | Answer |
+| --- | --- | --- | --- |
+| `GET /`, `/app.js`, `/style.css`, `/icon.svg`, `/beam_crypto.wasm` | none | | the embedded page (CSP header on `/`) |
+| `GET /api/hello` | none | | clock and mode, see section 2 |
+| `GET /api/state?v=<ver>&m=<msg>` | yes | | envelope kind 3 (long poll) |
+| `POST /api/msg` | yes | envelope kind 1 (at most 1 MiB of text) | `{"id":N}` |
+| `POST /api/up` | yes | envelope kind 2 | `{"stream":S,"chunks":n}` |
+| `POST /api/up/<S>/<i>` | yes | frame of chunk `i` | `{"ok":1}`, last one `{"ok":1,"done":1}` |
+| `POST /api/up/<S>/cancel` | yes | | `{"ok":1}` |
+| `GET /api/dl/<id>` | yes | | the framed stream (section 4) |
+| `POST /api/dl/<id>/ticket` | yes | | envelope kind 4 |
+| `GET /d/<token>/<name>` | token | | the file, unencrypted, `Content-Disposition: attachment` |
+| `GET /api/host/info` | console | | addresses, port, inbox, mode (JSON) |
+| `GET /api/host/qr.svg?ip=<a.b.c.d>` | console | | the phone URL for that address as an SVG QR code |
+| `POST /api/host/add` | console | the file; `X-Beam-Name: <percent-encoded name>` | `{"id":N}` |
+| `POST /api/host/del/<id>` | console | | `{"ok":1}` |
+| `POST /api/host/clip/send` | console | | the computer's clipboard text becomes a message |
+| `POST /api/host/clip/set/<msg>` | console | | that message goes to the computer's clipboard |
+| `POST /api/host/stop` | console | | `{"ok":1}`, then the hub stops |
+
+Errors are JSON `{"err":"<word>"}` with a 4xx or 5xx status. Bodies use
+`Content-Length`; chunked transfer coding is refused (501).
+
+### State document
+
+```json
+{"ver":12,"now":1765500000000,"mode":"aead",
+ "out":[{"id":1,"name":"photo.jpg","size":2345678}],
+ "msgs":[{"id":5,"from":"phone","t":1765500000000,"text":"..."}],
+ "more":0,
+ "in":[{"id":3,"name":"clip.mp4","size":9000000,"got":9000000,"t":1765500000000,"st":"ok","sha":"<sha-256 hex>"}]}
+```
+
+- `ver` changes whenever anything changes. The hub answers at once when `v` differs
+  from `ver` or a message newer than `m` exists; otherwise it waits up to 25 seconds.
+- `msgs` holds the messages newer than `m` (at most 50 are kept, in memory only).
+  `more: 1` means there are further messages: ask again with the new `m`.
+- `in` (files received, with progress and SHA-256) is sent to the console only.
+
+### Upload
+
+1. `POST /api/up` with the metadata envelope. The hub sanitizes the name, creates
+   `.beam.<random>.<S>.part` in the inbox and answers the stream id `S` and chunk count.
+2. `POST /api/up/S/i` for `i = 0 .. n-1`, in order, one at a time. A chunk out of
+   order gets 409; a wrong length, a wrong tag or a cut connection deletes the
+   `.part` file and ends the stream (400 or nothing).
+3. After the last chunk the `.part` file is renamed to the sanitized name, never
+   replacing a file: `name (1).ext`, `name (2).ext`... A stream idle for 60 seconds is
+   deleted. At most 32 uploads run at once.
+
+File names are reduced to their last path component and made valid UTF-8 without
+control, bidirectional-override or `< > : " / \ | ? *` characters; no leading dot, no
+trailing dot or space, Windows device names (`CON`, `NUL`, `COM1`...) prefixed with
+`_`, at most 200 bytes with the extension kept, `unnamed` if nothing is left.
+
+### Download
+
+`GET /api/dl/<id>` answers headers `X-Beam-Stream`, `X-Beam-Salt` (8 hex digits) and
+`X-Beam-Size`, then the framed stream. The client opens each frame as it arrives and
+refuses the file if any frame fails, if a frame is missing or if anything follows
+the last one.
+
+For files too large to hold in a phone browser's memory (the page uses this above
+128 MB, or when asked), `POST /api/dl/<id>/ticket` returns a 128-bit token in an
+envelope, and `GET /d/<token>/<name>` streams the file unencrypted to the browser's
+download manager. A token is valid for 10 minutes and is used up by one complete
+download. The page says plainly that this path is not encrypted.
+
+## 6. Limits
+
+| | |
+| --- | --- |
+| connections | 16 at once (more get 503), 30 s idle timeout, 16 KiB of headers |
+| texts | 1 MiB each, the last 50 kept in memory |
+| uploads | 32 at once, 60 s without data ends one |
+| outgoing files | 256 |
+| tickets | 64, 10 minutes each |
+| clock window | 90 s, replay cache 16,384 nonces |
+
+## 7. What this protects, and what it does not
+
+It protects against people on the same network who use the service without the key
+(every request is signed and used once) and against passive sniffing (contents, file
+names and texts are encrypted end to end; the key never crosses the network).
+
+It does not protect against an active attacker on the local network: the page itself
+is served over plain `http://`, so whoever can modify that traffic can replace the
+script that holds the key. A native client that brings its own code (Phase 2) does
+not have this limit for its own traffic. Nor does it protect a computer or phone that
+is already compromised.

@@ -1,0 +1,236 @@
+name: Release
+
+# Runs only when started by hand. Pushing a tag starts nothing. A release is
+#   git tag v1.0.0 && git push origin v1.0.0
+#   gh workflow run release.yml -f tag=v1.0.0 -f dry_run=false
+# The default is a dry run: everything is built, tested and audited, checksums and
+# acuens-release.json are written to the run summary, but nothing is attested or
+# published.
+#
+# Jobs: build-wasm (read-only, from the tag) builds beam_crypto.wasm once, runs every
+# test and audit gate, and hands the module to build-cli, which embeds the same bytes
+# into the program on Linux, macOS and Windows. publish computes checksums, attests
+# the three programs (Rekor) and creates the release; if Rekor or the release API
+# fails, re-run only the failed job: nothing is rebuilt.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag to release, vMAJOR.MINOR.PATCH (must already exist)
+        required: true
+        type: string
+      dry_run:
+        description: Dry run (build, test and audit, but attest and publish nothing)
+        type: boolean
+        default: true
+
+permissions: {}
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  build-wasm:
+    name: beam_crypto.wasm (build, tests, audit)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    outputs:
+      commit: ${{ steps.commit.outputs.commit }}
+    env:
+      TAG: ${{ inputs.tag }}
+    steps:
+      - name: Check the tag
+        run: |
+          [[ $TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::tag '$TAG' is not vMAJOR.MINOR.PATCH"; exit 1; }
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+          persist-credentials: false
+
+      - id: commit
+        run: echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: clang and lld (installed only if missing)
+        run: |
+          if ! command -v clang >/dev/null || ! { command -v wasm-ld >/dev/null || ls /usr/lib/llvm-*/bin/wasm-ld >/dev/null 2>&1; }; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq --no-install-recommends clang lld
+          fi
+          clang --version | head -n 1
+          node --version
+
+      - name: Build beam_crypto.wasm
+        run: ./build.sh wasm
+
+      - name: Tests and every audit gate (C, e2e, WASM in Node.js, live server)
+        env:
+          JS: node
+          REQUIRE_JS: 1
+        run: |
+          VERSION=${TAG#v} ./build.sh test
+          ./build.sh audit
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wasm
+          path: build/beam_crypto.wasm
+          if-no-files-found: error
+          retention-days: 1
+
+  build-cli:
+    name: Program ${{ matrix.platform }}
+    needs: build-wasm
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            platform: linux-x86_64
+            ext: ''
+          - os: macos-26
+            platform: macos-arm64
+            ext: ''
+          - os: windows-latest
+            platform: windows-x86_64
+            ext: .exe
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    env:
+      TAG: ${{ inputs.tag }}
+      PLATFORM: ${{ matrix.platform }}
+      EXT: ${{ matrix.ext }}
+    steps:
+      - name: Check the tag
+        run: |
+          [[ $TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::tag '$TAG' is not vMAJOR.MINOR.PATCH"; exit 1; }
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: wasm
+          path: build
+
+      - name: MinGW-w64 gcc (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          C:\msys64\usr\bin\pacman.exe -Sy --noconfirm --needed mingw-w64-ucrt-x86_64-gcc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "C:\msys64\ucrt64\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Build and test (C unit tests, e2e, live server)
+        env:
+          JS: node
+          REQUIRE_JS: 1
+        run: VERSION=${TAG#v} ./build.sh test
+
+      - name: Self-test, library allow-list, hardening and size gate
+        run: ./build.sh audit cli
+
+      - name: Name the file
+        run: cp "build/beam$EXT" "build/beam-$TAG-$PLATFORM$EXT"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cli-${{ matrix.platform }}
+          path: build/beam-${{ inputs.tag }}-${{ matrix.platform }}${{ matrix.ext }}
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    name: Checksums, attestation, release
+    needs: [build-wasm, build-cli]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write # create the release
+      id-token: write # sign the attestation with this run's identity
+      attestations: write # store the attestation
+    env:
+      TAG: ${{ inputs.tag }}
+      COMMIT: ${{ needs.build-wasm.outputs.commit }}
+      DRY_RUN: ${{ inputs.dry_run }}
+      REPO: ${{ github.repository }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: cli-*
+          path: dist
+          merge-multiple: true
+
+      - name: SHA256SUMS.txt, acuens-release.json, release notes
+        run: |
+          cd dist
+          files=("beam-$TAG-linux-x86_64" "beam-$TAG-macos-arm64" "beam-$TAG-windows-x86_64.exe")
+          for f in "${files[@]}"; do [ -f "$f" ] || { echo "::error::missing $f"; exit 1; }; done
+          [ "$(find . -type f | wc -l)" -eq 3 ] || { echo "::error::unexpected files: $(ls)"; exit 1; }
+          sha256sum "${files[@]}" > SHA256SUMS.txt
+          python3 - "$TAG" "$COMMIT" "${files[@]}" <<'EOF'
+          import hashlib, json, os, sys
+          tag, commit, files = sys.argv[1], sys.argv[2], sys.argv[3:]
+          platforms = ["linux-x86_64", "macos-arm64", "windows-x86_64"]
+          arts = [{"file": f, "platform": p, "bytes": os.path.getsize(f),
+                   "sha256": hashlib.sha256(open(f, "rb").read()).hexdigest()} for f, p in zip(files, platforms)]
+          meta = {"name": "beam", "version": tag[1:], "tag": tag, "commit": commit, "license": "MIT",
+                  "homepage": "https://github.com/acuens/beam", "repository": "https://github.com/acuens/beam",
+                  "artifacts": arts}
+          with open("acuens-release.json", "w") as out:
+              json.dump(meta, out, indent=2)
+              out.write("\n")
+          EOF
+          {
+            echo "Built by GitHub Actions from the public source at \`$TAG\` (\`$COMMIT\`), [workflow run]($RUN_URL),"
+            echo "with a build provenance attestation from GitHub for each program."
+            echo
+            echo "| File | Bytes | SHA-256 |"
+            echo "| --- | ---: | --- |"
+            for f in "${files[@]}"; do echo "| \`$f\` | $(wc -c < "$f" | tr -d ' ') | \`$(sha256sum "$f" | cut -d' ' -f1)\` |"; done
+            echo
+            echo "### Verify before running"
+            echo
+            echo '```sh'
+            echo "sha256sum -c SHA256SUMS.txt --ignore-missing"
+            echo "gh attestation verify beam-$TAG-linux-x86_64 --repo $REPO"
+            echo "chmod +x beam-$TAG-linux-x86_64 && ./beam-$TAG-linux-x86_64 --selftest"
+            echo '```'
+            echo
+            echo "- One file each, with the web page and beam_crypto.wasm (0 imports) inside; no installation."
+            echo "- Linux: glibc 2.34 or newer (links only libc.so.6). macOS: 12 or newer on Apple silicon, not notarized"
+            echo "  (\`xattr -d com.apple.quarantine\` after verifying). Windows: not code-signed, system DLLs only."
+            echo "- \`acuens-release.json\`: name, version, commit and the files above, for tools."
+          } > release-notes.md
+          { echo "## beam $TAG (dry run: $DRY_RUN)"; echo; cat release-notes.md; echo; echo '```json'; cat acuens-release.json; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          chmod +x "beam-$TAG-linux-x86_64" "beam-$TAG-macos-arm64"
+
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        if: ${{ !inputs.dry_run }}
+        with:
+          subject-path: |
+            dist/beam-${{ inputs.tag }}-linux-x86_64
+            dist/beam-${{ inputs.tag }}-macos-arm64
+            dist/beam-${{ inputs.tag }}-windows-x86_64.exe
+
+      - name: Create the GitHub release
+        if: ${{ !inputs.dry_run }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          cd dist
+          gh release create "$TAG" --verify-tag --title "beam $TAG" --notes-file release-notes.md \
+            "beam-$TAG-linux-x86_64" "beam-$TAG-macos-arm64" "beam-$TAG-windows-x86_64.exe" \
+            SHA256SUMS.txt acuens-release.json

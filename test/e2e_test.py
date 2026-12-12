@@ -1,0 +1,713 @@
+#!/usr/bin/env python3
+"""End-to-end and cross-implementation tests of acuens/beam. Standard library only.
+
+    python3 test/e2e_test.py --cli build/beam --kat build/test_core \\
+        --wasm build/beam_crypto.wasm [--js node] [--require-js] [--big-mib 64]
+
+1. The Python reference (test/beam_ref.py) against RFC 8439 vectors.
+2. test_core --kat: native outputs equal the Python reference, byte for byte.
+3. test_core --qr: QR codes for URLs of every length from 1 to 271 bytes, decoded by
+   the independent decoder in test/qr_decode.py.
+4. beam_crypto.wasm in a real engine (bun or node, test/wasm_check.mjs): 0 imports,
+   allow-listed exports, fixed memory, outputs equal the Python reference.
+5. A real beam process on the loopback interface, driven as a phone and as the
+   console: refusals (no auth, wrong key, replay, stale clock, host calls from
+   elsewhere, forged tags, path traversal), uploads and downloads checked by SHA-256,
+   texts both ways, the QR codes it prints and serves, then stop and cleanup.
+"""
+import argparse
+import atexit
+import hashlib
+import http.client
+import json
+import os
+import queue
+import random
+import secrets
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import beam_ref as R  # noqa: E402
+import qr_decode  # noqa: E402
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+checks = 0
+
+
+def check(cond, msg):
+    global checks
+    checks += 1
+    if not cond:
+        print(f"e2e: FAIL: {msg}", file=sys.stderr)
+        sys.exit(1)
+
+
+def run(cmd, **kw):
+    p = subprocess.run(cmd, capture_output=True, **kw)
+    if p.returncode:
+        print(p.stdout.decode(errors="replace"), p.stderr.decode(errors="replace"), file=sys.stderr)
+        check(False, f"{os.path.basename(cmd[0])} exited with {p.returncode}")
+    return p
+
+
+# ---------------------------------------------------------------- 1. the reference itself
+
+def check_reference():
+    pt = (b"Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, "
+          b"sunscreen would be it.")
+    sealed = R.aead_seal(bytes(range(0x80, 0xA0)), bytes.fromhex("070000004041424344454647"),
+                         bytes.fromhex("50515253c0c1c2c3c4c5c6c7"), pt)
+    check(sealed[-16:].hex() == "1ae10b594f09e26a7e902ecbd0600691" and sealed[:4].hex() == "d31a8d34", "reference AEAD vector")
+    check(R.poly1305(bytes.fromhex("85d6be7857556d337f4452fe42d506a80103808afb0db2fd4abff6af4149f51b"),
+                     b"Cryptographic Forum Research Group").hex() == "a8061dc1305136c6c22b8baf0c0127a9", "reference Poly1305")
+    print("e2e: Python reference matches RFC 8439 2.5.2 and 2.8.2")
+
+
+# ---------------------------------------------------------------- 2. native KAT
+
+def pattern(n, seed):
+    return bytes(((i * 31 + seed * 17 + 7) & 255) for i in range(n))
+
+
+def check_kat(kat_bin):
+    got = json.loads(run([kat_bin, "--kat"]).stdout)
+    master = bytes.fromhex(got["master"])
+    keys = R.derive_keys(master)
+    for name in ("auth", "p2c", "c2p", "msg"):
+        check(got["keys"][name] == keys[name].hex(), f"native key {name}")
+    for a in got["auth"]:
+        check(a["tag"] == R.auth_tag(keys["auth"], a["method"], a["target"], a["nonce"]).hex(), "native auth tag")
+    salt = bytes.fromhex("deadbeef")
+    for c in got["chunks"]:
+        key = keys["p2c"] if c["dir"] == R.DIR_P2C else keys["c2p"]
+        sealed = R.chunk_seal(key, c["dir"], salt, c["stream"], c["index"], c["final"], pattern(c["len"], c["seed"]))
+        check(c["ct"] + c["tag"] == sealed.hex(), f"native chunk of {c['len']} bytes")
+    for m in got["msgs"]:
+        env = bytes.fromhex(m["env"])
+        check(env == R.msg_seal(keys["msg"], m["dir"], m["kind"], env[:12], pattern(m["len"], m["seed"])), "native envelope")
+    for p in got["poly"]:
+        check(p["tag"] == R.poly1305(bytes.fromhex(p["key"]), bytes.fromhex(p["msg"])).hex(), "native Poly1305 edge case")
+    for h in got["hkdf"]:
+        check(h["okm"] == R.hkdf_expand(master, h["info"].encode(), len(h["okm"]) // 2).hex(), "native HKDF-Expand")
+    for b in got["b64"]:
+        check(b["out"] == R.b64url(bytes.fromhex(b["in"])), "native base64url")
+    n = len(got["chunks"]) + len(got["msgs"]) + len(got["poly"]) + len(got["hkdf"]) + len(got["b64"]) + 7
+    print(f"e2e: native core equals the Python reference ({n} outputs: keys, auth tags, chunks, envelopes, "
+          f"Poly1305 carry cases, HKDF, base64url)")
+
+
+# ---------------------------------------------------------------- 3. QR codes
+
+def parse_matrices(text):
+    lines = text.splitlines()
+    out, i = [], 0
+    while i < len(lines):
+        v, size, level, mask = lines[i].split()
+        size = int(size)
+        out.append(([[int(c) for c in row] for row in lines[i + 1:i + 1 + size]], int(v), level, int(mask)))
+        i += 1 + size
+    return out
+
+
+def check_qr(kat_bin):
+    rnd = random.Random(1)
+    alpha = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_./:#&=?%~"
+    urls = ["".join(rnd.choice(alpha) for _ in range(n)) for n in range(1, 272)]
+    for ip in ("10.0.0.2", "192.168.1.23", "192.168.100.200", "172.16.254.254"):
+        for port in (8080, 52817, 65535):
+            urls.append(f"http://{ip}:{port}/#k={R.b64url(os.urandom(32))}")
+    out = run([kat_bin, "--qr"], input=("\n".join(urls) + "\n").encode()).stdout.decode()
+    mats = parse_matrices(out)
+    check(len(mats) == len(urls), "one QR code per URL")
+    versions, masks = set(), set()
+    for url, (m, v, level, mask) in zip(urls, mats):
+        check(qr_decode.decode(m).decode() == url, f"QR of {len(url)} bytes decodes")
+        check(qr_decode.info(m) == {"version": v, "level": level, "mask": mask}, "QR format information")
+        versions.add(v)
+        masks.add(mask)
+    check(versions == set(range(1, 11)) and len(masks) >= 6, "QR versions 1-10 and most masks exercised")
+    print(f"e2e: {len(urls)} QR codes (1-271 bytes, versions 1-10, {len(masks)} masks) decoded by the "
+          f"independent decoder")
+
+
+# ---------------------------------------------------------------- 4. WASM
+
+def check_wasm(wasm, js, require_js):
+    data = open(wasm, "rb").read()
+    check(data[:8] == b"\0asm\1\0\0\0", "WASM header")
+    if not js:
+        check(not require_js, "no JavaScript runtime (bun or node) for the WASM run")
+        print("e2e: no bun or node: WASM engine run skipped")
+        return
+    got = json.loads(run([js, os.path.join(ROOT, "test", "wasm_check.mjs"), wasm]).stdout)
+    keys = R.derive_keys(bytes(range(32)))
+    for a in got["auth"]:
+        check(a["tag"] == R.auth_tag(keys["auth"], a["method"], a["target"], a["nonce"]).hex(), "WASM auth tag")
+    salt = (0xA1B2C3D4).to_bytes(4, "little")
+    for c in got["chunks"]:
+        key = keys["p2c"] if c["dir"] == 1 else keys["c2p"]
+        sealed = R.chunk_seal(key, c["dir"], salt, c["stream"], c["index"], c["fin"],
+                              bytes(((i * 31 + 7) & 255) for i in range(c["len"])))
+        check(hashlib.sha256(sealed).hexdigest() == c["sha256"] and sealed[:48].hex() == c["head"], f"WASM chunk {c['len']}")
+    for m in got["msgs"]:
+        env = R.msg_seal(keys["msg"], m["dir"], m["kind"], bytes(range(0xF0, 0xFC)), m["text"].encode())
+        check(env.hex() == m["env"], "WASM envelope")
+    print(f"e2e: beam_crypto.wasm in {got['engine']}: {got['bytes']} bytes, 0 imports, {len(got['exports'])} exports, "
+          f"fixed memory, {got['checks']} engine-side checks, outputs equal the Python reference")
+
+
+# ---------------------------------------------------------------- 5. a live beam process
+
+HALF = {" ": (0, 0), "▀": (1, 0), "▄": (0, 1), "█": (1, 1)}
+
+
+def terminal_qr(lines):
+    """The half-block QR code printed by beam (stdout is not a terminal: dark = drawn)."""
+    # QR lines, the all-light quiet-zone lines included: "  " + width characters of HALF
+    rows = [ln[2:] for ln in lines if len(ln) >= 2 + 21 and ln.startswith("  ") and set(ln[2:]) <= set(HALF)]
+    width = max(len(r) for r in rows)
+    check(all(len(r) == width for r in rows) and len(rows) == (width + 1) // 2, "terminal QR block shape")
+    m = []
+    for r in rows:
+        r = r.ljust(width)
+        m.append([HALF[c][0] for c in r])
+        m.append([HALF[c][1] for c in r])
+    quiet = 2
+    size = width - 2 * quiet
+    return [row[quiet:quiet + size] for row in m[quiet:quiet + size]]
+
+
+def svg_matrix(svg):
+    import re
+    view = re.search(r'viewBox="0 0 (\d+) (\d+)"', svg)
+    w = int(view.group(1))
+    grid = [[0] * w for _ in range(w)]
+    for x, y, rw, rh in re.findall(r'<rect x="(\d+)" y="(\d+)" width="(\d+)" height="(\d+)"/>', svg):
+        for dy in range(int(rh)):
+            for dx in range(int(rw)):
+                grid[int(y) + dy][int(x) + dx] = 1
+    q = 4
+    border = [grid[y][x] for y in range(w) for x in range(w) if x < q or y < q or x >= w - q or y >= w - q]
+    check(not any(border), "SVG quiet zone of 4 light modules")
+    return [row[q:w - q] for row in grid[q:w - q]]
+
+
+class Beam:
+    def __init__(self, exe, args, cwd):
+        flags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
+        self.p = subprocess.Popen([exe] + args, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                  stdin=subprocess.DEVNULL, creationflags=flags)
+        atexit.register(lambda: self.p.poll() is None and self.p.kill())  # never leave a server behind
+        self.lines = []
+        self.q = queue.Queue()
+        threading.Thread(target=self._read, daemon=True).start()
+        deadline = time.time() + 20
+        while not any(ln.startswith("  console ") for ln in self.lines):
+            check(time.time() < deadline and self.p.poll() is None, "beam starts and prints its console URL\n" + "\n".join(self.lines))
+            try:
+                self.lines.append(self.q.get(timeout=0.2))
+            except queue.Empty:
+                pass
+        phone = next(ln for ln in self.lines if ln.startswith("  phone ")).split()[1]
+        console = next(ln for ln in self.lines if ln.startswith("  console ")).split()[1]
+        self.phone_url, self.console_url = phone, console
+        frag = dict(kv.split("=", 1) for kv in console.split("#", 1)[1].split("&"))
+        self.K = R.b64url_decode(frag["k"])
+        self.H = frag["host"]
+        self.port = int(console.split(":")[2].split("/")[0])
+
+    def _read(self):
+        for raw in self.p.stdout:
+            self.q.put(raw.decode("utf-8", errors="replace").rstrip("\r\n"))
+
+    def drain(self):
+        while True:
+            try:
+                self.lines.append(self.q.get_nowait())
+            except queue.Empty:
+                return "\n".join(self.lines)
+
+    def wait(self, timeout=10):
+        try:
+            code = self.p.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            self.p.kill()
+            check(False, "beam stops within %d s" % timeout)
+        time.sleep(0.2)
+        return code, self.drain()
+
+    def peak_memory(self):
+        """Peak resident memory in bytes (Linux VmHWM, Windows PeakWorkingSetSize), or None."""
+        if os.path.exists(f"/proc/{self.p.pid}/status"):
+            for ln in open(f"/proc/{self.p.pid}/status"):
+                if ln.startswith("VmHWM:"):
+                    return int(ln.split()[1]) * 1024
+        if os.name == "nt":
+            import ctypes
+            from ctypes import wintypes as wt
+
+            class PMC(ctypes.Structure):
+                _fields_ = [("cb", wt.DWORD), ("PageFaultCount", wt.DWORD)] + [
+                    (n, ctypes.c_size_t) for n in ("PeakWorkingSetSize", "WorkingSetSize", "QuotaPeakPagedPoolUsage",
+                                                   "QuotaPagedPoolUsage", "QuotaPeakNonPagedPoolUsage",
+                                                   "QuotaNonPagedPoolUsage", "PagefileUsage", "PeakPagefileUsage")]
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.OpenProcess.restype = wt.HANDLE
+            h = k32.OpenProcess(0x1000 | 0x0010, False, self.p.pid)
+            pmc = PMC()
+            pmc.cb = ctypes.sizeof(PMC)
+            ok = k32.K32GetProcessMemoryInfo(h, ctypes.byref(pmc), pmc.cb)
+            k32.CloseHandle(h)
+            return pmc.PeakWorkingSetSize if ok else None
+        return None
+
+
+class Client:
+    """A phone (or, with host=True, the console) speaking the beam protocol."""
+
+    def __init__(self, port, K, H=None, source=None, key_override=None, host_header=None):
+        self.port, self.H, self.source, self.host_header = port, H, source, host_header
+        self.keys = R.derive_keys(key_override or K)
+        self.conn = None
+        self.sync()
+
+    def connect(self):
+        if self.conn is None:
+            self.conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=60, source_address=self.source)
+        return self.conn
+
+    def raw(self, method, target, body=b"", headers=None):
+        for attempt in range(2):
+            c = self.connect()
+            try:
+                c.putrequest(method, target, skip_host=self.host_header is not None, skip_accept_encoding=True)
+                if self.host_header is not None:
+                    c.putheader("Host", self.host_header)
+                for k, v in (headers or {}).items():
+                    c.putheader(k, v)
+                c.putheader("Content-Length", str(len(body)))
+                c.endheaders(body)
+                r = c.getresponse()
+                data = r.read()
+                if r.getheader("Connection", "").lower() == "close":
+                    self.close()
+                return r.status, {k.lower(): v for k, v in r.getheaders()}, data
+            except (ConnectionError, http.client.HTTPException, socket.timeout):
+                self.close()
+                if attempt:
+                    raise
+        raise AssertionError("unreachable")
+
+    def close(self):
+        if self.conn:
+            self.conn.close()
+        self.conn = None
+
+    def sync(self):
+        t0 = time.time() * 1000
+        status, _, data = self.raw("GET", "/api/hello")
+        check(status == 200, "/api/hello answers without authentication")
+        j = json.loads(data)
+        self.offset = j["now"] - (t0 + time.time() * 1000) / 2
+        self.mode = j["mode"]
+
+    def headers(self, method, target, nonce=None):
+        nonce = nonce or f"{int(time.time() * 1000 + self.offset)}-{secrets.token_hex(8)}"
+        h = {"X-Beam-Nonce": nonce, "X-Beam-Auth": R.b64url(R.auth_tag(self.keys["auth"], method, target, nonce))}
+        if self.H:
+            h["X-Beam-Host"] = self.H
+        return h
+
+    def req(self, method, target, body=b"", extra=None):
+        h = self.headers(method, target)
+        h.update(extra or {})
+        return self.raw(method, target, body, h)
+
+    # payload envelopes
+    def seal(self, kind, data):
+        return data if self.mode == "plain" else R.msg_seal(self.keys["msg"], R.DIR_P2C, kind, os.urandom(12), data)
+
+    def open(self, kind, env):
+        return env if self.mode == "plain" else R.msg_open(self.keys["msg"], R.DIR_C2P, kind, env)
+
+    def state(self, ver=0, since=0):
+        status, _, data = self.req("GET", f"/api/state?v={ver}&m={since}")
+        check(status == 200, f"state answers 200 (got {status})")
+        plain = self.open(R.KIND_STATE, data)
+        check(plain is not None, "state envelope opens")
+        return json.loads(plain)
+
+    def upload(self, name, data, tamper=None, salt=None):
+        salt = salt or os.urandom(4)
+        meta = struct.pack("<Q", len(data)) + salt + name.encode()
+        status, _, body = self.req("POST", "/api/up", self.seal(R.KIND_UPLOAD, meta))
+        if status != 200:
+            return status, None
+        j = json.loads(body)
+        sid, n = j["stream"], j["chunks"]
+        check(n == R.chunk_count(len(data)), "chunk count announced by the server")
+        for i in range(n):
+            pt = data[i * R.CHUNK:(i + 1) * R.CHUNK]
+            if self.mode == "plain":
+                frame = pt
+            else:
+                frame = R.frame(self.keys["p2c"], R.DIR_P2C, salt, sid, i, i == n - 1, pt)
+            if tamper and tamper[0] == i:
+                frame = tamper[1](frame)
+            status, _, body = self.req("POST", f"/api/up/{sid}/{i}", frame)
+            if status != 200:
+                return status, json.loads(body or b"{}")
+        return status, json.loads(body)
+
+    def download(self, fid):
+        status, h, body = self.req("GET", f"/api/dl/{fid}")
+        check(status == 200, f"AEAD download answers 200 (got {status})")
+        size, sid, salt = int(h["x-beam-size"]), int(h["x-beam-stream"]), bytes.fromhex(h["x-beam-salt"])
+        check(len(body) == R.stream_bytes(size), "framed stream length")
+        plain = R.decrypt_stream(self.keys["c2p"], R.DIR_C2P, salt, sid, body, size)
+        check(plain is not None, "every downloaded chunk authenticates")
+        return plain, (sid, salt, body, size)
+
+
+def inbox_files(d):
+    return sorted(os.listdir(d))
+
+
+def wait_for(cond, what, timeout=10):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if cond():
+            return
+        time.sleep(0.05)
+    check(False, what)
+
+
+def can_bind(addr):
+    try:
+        s = socket.socket()
+        s.bind((addr, 0))
+        s.close()
+        return True
+    except OSError:
+        return False
+
+
+def check_server(exe, big_mib):
+    tmp = tempfile.mkdtemp(prefix="beam-e2e-")
+    inbox = os.path.join(tmp, "inbox")
+    os.mkdir(inbox)
+    rnd = random.Random(7)
+    queued = os.path.join(tmp, "queued-4.5MiB.bin")
+    queued_data = rnd.randbytes(4 * R.CHUNK + R.CHUNK // 2)
+    open(queued, "wb").write(queued_data)
+    zh_queued = os.path.join(tmp, "说明 v2.txt")
+    open(zh_queued, "wb").write("电脑发给手机的文件 ✓\n".encode())
+    big = None
+    if big_mib:
+        big = os.path.join(tmp, "big.bin")
+        with open(big, "wb") as f:
+            for _ in range(big_mib):
+                f.write(os.urandom(R.CHUNK))
+    args = ["--bind", "127.0.0.1", "-o", inbox, "-t", "preloaded 你好 👋", queued, zh_queued] + ([big] if big else [])
+    b = Beam(exe, args, tmp)
+    check(b.phone_url.startswith(f"http://127.0.0.1:{b.port}/#k=") and len(b.K) == 32, "phone URL with a 256-bit key")
+    check(any("AEAD encryption: ChaCha20-Poly1305" in ln for ln in b.lines), "terminal states AEAD mode")
+    check(qr_decode.decode(terminal_qr(b.lines)).decode() == b.phone_url, "terminal QR code decodes to the phone URL")
+    phone = Client(b.port, b.K)
+    host = Client(b.port, b.K, H=b.H)
+
+    # ---- static page and public endpoints
+    st, h, page = phone.raw("GET", "/")
+    check(st == 200 and b"Content-Security-Policy" in page and "default-src 'none'" in h.get("content-security-policy", ""),
+          "page served with its CSP header")
+    check(h.get("x-frame-options") == "DENY" and h.get("x-content-type-options") == "nosniff", "page security headers")
+    st, h, wasm = phone.raw("GET", "/beam_crypto.wasm")
+    check(st == 200 and h["content-type"] == "application/wasm" and wasm[:4] == b"\0asm", "WASM served")
+    check(phone.raw("GET", "/nothing")[0] == 404 and phone.raw("POST", "/")[0] == 405, "404 and 405")
+
+    # ---- refusals
+    refused = 0
+    for target in ("/api/state", "/api/msg", "/api/up", "/api/dl/1", "/api/host/info", "/api/host/stop"):
+        st = phone.raw("POST" if target in ("/api/msg", "/api/up", "/api/host/stop") else "GET", target)[0]
+        check(st == 401, f"{target} without authentication: 401 (got {st})")
+        refused += 1
+    wrong = Client(b.port, b.K, key_override=os.urandom(32))
+    check(wrong.req("GET", "/api/state?v=0&m=0")[0] == 401, "wrong key: 401")
+    h1 = phone.headers("GET", "/api/state?v=0&m=0")
+    check(phone.raw("GET", "/api/state?v=0&m=0", headers=h1)[0] == 200, "signed request accepted once")
+    check(phone.raw("GET", "/api/state?v=0&m=0", headers=h1)[0] == 401, "the same request replayed: 401")
+    check(phone.raw("GET", "/api/state?v=1&m=0", headers=phone.headers("GET", "/api/state?v=0&m=0"))[0] == 401,
+          "signature of another target: 401")
+    stale = f"{int(time.time() * 1000 + phone.offset - 600000)}-{secrets.token_hex(8)}"
+    st, _, body = phone.raw("GET", "/api/state?v=0&m=0", headers=phone.headers("GET", "/api/state?v=0&m=0", stale))
+    check(st == 401 and json.loads(body)["err"] == "clock", "nonce 10 minutes old: 401 clock")
+    check(phone.req("GET", "/api/host/info")[0] == 403, "console call without the host token: 403")
+    forged = Client(b.port, b.K, H=R.b64url(os.urandom(16)))
+    check(forged.req("GET", "/api/host/info")[0] == 403, "console call with a forged host token: 403")
+    rebind = Client(b.port, b.K, H=b.H, host_header=f"attacker.example:{b.port}")
+    check(rebind.req("GET", "/api/host/info")[0] == 403, "valid host token with a foreign Host header: 403")
+    remote = "skipped (127.0.0.2 not available)"
+    if can_bind("127.0.0.2"):
+        lan = Client(b.port, b.K, H=b.H, source=("127.0.0.2", 0))
+        check(lan.req("GET", "/api/host/info")[0] == 403, "valid host token from another address: 403")
+        check(lan.req("POST", "/api/host/stop")[0] == 403, "stop from another address: 403")
+        st = Client(b.port, b.K, source=("127.0.0.2", 0)).req("GET", "/api/state?v=0&m=0")[0]
+        check(st == 200, "a phone (not 127.0.0.1) may use the phone API")
+        remote = "refused from 127.0.0.2"
+    check(host.req("GET", "/api/host/info")[0] == 200, "console call from 127.0.0.1 with the host token: 200")
+
+    # forged or broken uploads leave nothing behind
+    def flip(i):
+        return lambda f: f[:i] + bytes([f[i] ^ 1]) + f[i + 1:]
+
+    def settled(name, what):
+        # checked the moment the error arrives, without waiting: the server fails the
+        # stream (deletes the .part, marks the file) before it answers
+        parts = [f for f in inbox_files(inbox) if f.endswith(".part")]
+        check(not parts, f"{what}: no .part left when the error arrives ({parts})")
+        entry = [f for f in host.state()["in"] if f["name"] == name][-1]
+        check(entry["st"] == "fail", f"{what}: the console already lists {name} as failed ({entry['st']})")
+
+    st, j = phone.upload("tampered.bin", os.urandom(3000), tamper=(0, lambda f: f[:-1] + bytes([f[-1] ^ 1])))
+    check(st == 400 and j.get("err") == "tag", "flipped Poly1305 tag bit: 400 tag")
+    settled("tampered.bin", "flipped tag bit")
+    st, j = phone.upload("tampered2.bin", os.urandom(R.CHUNK + 10), tamper=(1, flip(8)))  # chunk 1: 4 + 10 + 16 bytes
+    check(st == 400 and j.get("err") == "tag", "flipped ciphertext bit in chunk 1: 400 tag")
+    settled("tampered2.bin", "flipped ciphertext bit after a good chunk")
+    st, j = phone.upload("short.bin", os.urandom(5000), tamper=(0, lambda f: f[:-1]))
+    check(st == 400 and j.get("err") == "length", "frame one byte short: 400 length")
+    settled("short.bin", "short frame")
+    evil = Client(b.port, b.K)
+    evil.keys = dict(evil.keys, p2c=os.urandom(32))
+    st, _ = evil.upload("wrongkey.bin", b"x" * 100)
+    check(st == 400, "chunk encrypted with another key: 400")
+    settled("wrongkey.bin", "chunk under another key")
+    evil.keys = dict(evil.keys, msg=os.urandom(32))
+    st, _ = evil.upload("wrongmeta.bin", b"x" * 100)
+    check(st == 400, "upload metadata sealed with another key: 400")
+    # chunks out of order, and a connection cut in the middle of a chunk
+    salt = os.urandom(4)
+    data = os.urandom(2 * R.CHUNK + 5)
+    st, _, body = phone.req("POST", "/api/up", phone.seal(R.KIND_UPLOAD, struct.pack("<Q", len(data)) + salt + b"order.bin"))
+    sid = json.loads(body)["stream"]
+    fr1 = R.frame(phone.keys["p2c"], R.DIR_P2C, salt, sid, 1, False, data[R.CHUNK:2 * R.CHUNK])
+    check(phone.req("POST", f"/api/up/{sid}/1", fr1)[0] == 409, "chunk 1 before chunk 0: 409")
+    fr0 = R.frame(phone.keys["p2c"], R.DIR_P2C, salt, sid, 0, False, data[:R.CHUNK])
+    s = socket.create_connection(("127.0.0.1", b.port))
+    hd = phone.headers("POST", f"/api/up/{sid}/0")
+    s.sendall((f"POST /api/up/{sid}/0 HTTP/1.1\r\nHost: x\r\nContent-Length: {len(fr0)}\r\n" +
+               "".join(f"{k}: {v}\r\n" for k, v in hd.items()) + "\r\n").encode() + fr0[:len(fr0) // 2])
+    time.sleep(0.3)
+    s.close()
+    wait_for(lambda: not any(f.endswith(".part") for f in inbox_files(inbox)), ".part deleted after a cut connection")
+    check(inbox_files(inbox) == [], f"no file from refused uploads, no .part left: {inbox_files(inbox)}")
+    refused += 15
+
+    # ---- uploads (phone to computer)
+    t0 = time.time()
+    multi = rnd.randbytes(3 * R.CHUNK + R.CHUNK // 2 + 123)  # 4 chunks
+    cases = [("empty.txt", b""), ("照片 2026-12 ✓.jpg", rnd.randbytes(70000)), ("multi-3.5MiB.bin", multi),
+             ("../../evil.txt", b"traversal"), ("CON.txt", b"reserved"), ("dup.txt", b"first"), ("dup.txt", b"second")]
+    for name, payload in cases:
+        st, j = phone.upload(name, payload)
+        check(st == 200 and j.get("done") == 1, f"upload {name!r}: {st} {j}")
+    up_secs = time.time() - t0
+    want = {"empty.txt": b"", "照片 2026-12 ✓.jpg": cases[1][1], "multi-3.5MiB.bin": multi, "evil.txt": b"traversal",
+            "_CON.txt": b"reserved", "dup.txt": b"first", "dup (1).txt": b"second"}
+    check(inbox_files(inbox) == sorted(want), f"inbox holds exactly {sorted(want)}: {inbox_files(inbox)}")
+    for name, payload in want.items():
+        got = open(os.path.join(inbox, name), "rb").read()
+        check(hashlib.sha256(got).digest() == hashlib.sha256(payload).digest(), f"SHA-256 of {name!r}")
+    check(not os.path.exists(os.path.join(tmp, "evil.txt")), "nothing written outside the inbox")
+    s = host.state()
+    oks = {f["name"]: f for f in s["in"] if f["st"] == "ok"}
+    check(oks["multi-3.5MiB.bin"]["sha"] == hashlib.sha256(multi).hexdigest(), "console lists the SHA-256 of a received file")
+    check("in" not in phone.state(), "the received-files list is for the console only")
+
+    # ---- downloads (computer to phone)
+    s = phone.state()
+    out = {f["name"]: f for f in s["out"]}
+    check(set(out) >= {"queued-4.5MiB.bin", "说明 v2.txt"}, f"queued files listed: {list(out)}")
+    t0 = time.time()
+    got, (sid1, _, _, _) = phone.download(out["queued-4.5MiB.bin"]["id"])
+    dn_secs = time.time() - t0
+    check(hashlib.sha256(got).digest() == hashlib.sha256(queued_data).digest(), "4.5 MiB download: SHA-256 equal (5 chunks)")
+    got2, (sid2, salt2, body2, size2) = phone.download(out["说明 v2.txt"]["id"])
+    check(got2 == "电脑发给手机的文件 ✓\n".encode() and sid2 != sid1, "second download: new stream id, content equal")
+    bad = bytearray(body2)
+    bad[10] ^= 1
+    check(R.decrypt_stream(phone.keys["c2p"], R.DIR_C2P, salt2, sid2, bytes(bad), size2) is None, "a flipped downloaded byte fails")
+    check(R.decrypt_stream(phone.keys["c2p"], R.DIR_C2P, salt2, sid2, body2[:-1], size2) is None, "a truncated download fails")
+    # one-time direct link
+    st, _, env = phone.req("POST", f"/api/dl/{out['queued-4.5MiB.bin']['id']}/ticket")
+    tok = phone.open(R.KIND_TICKET, env).decode()
+    check(st == 200 and len(tok) == 32, "direct download ticket")
+    st, h, raw = phone.raw("GET", f"/d/{tok}/queued.bin")
+    check(st == 200 and raw == queued_data and "attachment" in h["content-disposition"], "direct download content")
+    check(phone.raw("GET", f"/d/{tok}/queued.bin")[0] == 403, "the ticket works once")
+    check(phone.raw("GET", f"/d/{'0' * 32}/x")[0] == 403, "an unknown ticket: 403")
+    # the console adds a file for the phone, then removes it
+    payload = rnd.randbytes(R.CHUNK + 999)
+    st, _, body = host.req("POST", "/api/host/add", payload, {"X-Beam-Name": "%E6%8B%96%E5%85%A5%20dropped.bin"})
+    check(st == 200, "console upload to the outgoing list")
+    added = json.loads(body)["id"]
+    s = phone.state()
+    names = {f["id"]: f["name"] for f in s["out"]}
+    check(names.get(added) == "拖入 dropped.bin", "dropped file listed for the phone with its UTF-8 name")
+    check(phone.download(added)[0] == payload, "dropped file downloads intact")
+    check(host.req("POST", f"/api/host/del/{added}")[0] == 200 and added not in {f["id"] for f in phone.state()["out"]},
+          "console removes a file from the list")
+    check(phone.req("GET", f"/api/dl/{added}")[0] == 410, "removed file: 410")
+
+    # ---- texts both ways
+    s = phone.state()
+    check(any(m["text"] == "preloaded 你好 👋" and m["from"] == "pc" for m in s["msgs"]), "--text message for the phone")
+    text = "手机 → 电脑：验证码 428517 ✓ 👍 https://example.org/a?b=1&c=\"2\"\n第二行\ttab"
+    st, _, _ = phone.req("POST", "/api/msg", phone.seal(R.KIND_TEXT, text.encode()))
+    check(st == 200, "text from the phone")
+    s = host.state()
+    check(s["msgs"][-1]["text"] == text and s["msgs"][-1]["from"] == "phone", "text arrives intact (Chinese, emoji, quotes, tab)")
+    reply = "电脑 → 手机 ✓ 🎉"
+    check(host.req("POST", "/api/msg", host.seal(R.KIND_TEXT, reply.encode()))[0] == 200, "text from the console")
+    last = phone.state()["msgs"][-1]
+    check(last["text"] == reply and last["from"] == "pc", "console text arrives on the phone")
+    check(phone.req("POST", "/api/msg", phone.seal(R.KIND_TEXT, b"\xff\xfe"))[0] == 400, "text that is not UTF-8: 400")
+    st, _, _ = phone.req("POST", "/api/msg", R.msg_seal(phone.keys["msg"], R.DIR_C2P, R.KIND_TEXT, os.urandom(12), b"reflected"))
+    check(st == 400, "a server-direction envelope sent back: 400")
+    # long polling returns at once on a change
+    ver = phone.state()["ver"]
+    t1 = threading.Thread(target=lambda: (time.sleep(0.5), host.req("POST", "/api/msg", host.seal(R.KIND_TEXT, b"wake"))))
+    poller = Client(b.port, b.K)
+    t1.start()
+    t0 = time.time()
+    s = poller.state(ver, last["id"])
+    t1.join()
+    check(s["msgs"] and s["msgs"][-1]["text"] == "wake" and time.time() - t0 < 5, "long poll wakes on a new message")
+
+    # ---- QR code served to the console (SVG)
+    st, h, svg = host.req("GET", "/api/host/qr.svg?ip=127.0.0.1")
+    check(st == 200 and h["content-type"] == "image/svg+xml", "QR SVG")
+    check(qr_decode.decode(svg_matrix(svg.decode())).decode() == b.phone_url, "SVG QR code decodes to the phone URL")
+    check(host.req("GET", "/api/host/qr.svg?ip=8.8.8.8")[0] == 400, "QR for an address that is not ours: 400")
+    info = json.loads(host.req("GET", "/api/host/info")[2])
+    check(os.path.samefile(info["inbox"], inbox) and info["port"] == b.port and info["mode"] == "aead", "console info")
+
+    big_note = ""
+    if big:
+        size = os.path.getsize(big)
+        bid = next(f["id"] for f in phone.state()["out"] if f["name"] == "big.bin")
+        t0 = time.time()
+        st, h, body = phone.req("GET", f"/api/dl/{bid}")
+        secs = time.time() - t0
+        sid, salt = int(h["x-beam-stream"]), bytes.fromhex(h["x-beam-salt"])
+        check(st == 200 and len(body) == R.stream_bytes(size), "big download length")
+        n = R.chunk_count(size)
+        first = R.chunk_open(phone.keys["c2p"], R.DIR_C2P, salt, sid, 0, n == 1, body[4:4 + R.CHUNK + 16])
+        lastf = body[-(R.CHUNK + 20):]
+        lastp = R.chunk_open(phone.keys["c2p"], R.DIR_C2P, salt, sid, n - 1, True, lastf[4:])
+        raw = open(big, "rb").read()
+        check(first == raw[:R.CHUNK] and lastp == raw[-R.CHUNK:], "big download: first and last chunks authenticate")
+        big_note = f", {big_mib} MiB AEAD download in {secs:.1f} s ({size / secs / 1048576:.0f} MiB/s on loopback)"
+
+    peak = b.peak_memory()
+    mem_note = f", peak memory {peak / 1048576:.1f} MiB" if peak else ""
+    if peak:
+        check(peak < 64 * 1048576, f"peak memory {peak} bytes stays bounded")
+
+    # ---- stop from the console: everything wiped, the console's temporary files deleted
+    st, _, body = phone.req("POST", "/api/up", phone.seal(R.KIND_UPLOAD, struct.pack("<Q", 5000) + os.urandom(4) + b"left.bin"))
+    check(st == 200 and any(f.endswith(".part") for f in inbox_files(inbox)), "an unfinished upload has a .part file")
+    check(host.req("POST", "/api/host/stop")[0] == 200, "stop from the console")
+    code, log = b.wait()
+    check(code == 0, f"beam exits 0 after stop (got {code})")
+    check("stopped: keys and messages wiped, 1 unfinished .part file(s) and 0 console upload(s) deleted" in log,
+          "stop log: keys wiped, .part deleted")
+    check(not any(f.endswith(".part") for f in inbox_files(inbox)), "no .part file after stop")
+    check("refused" in log and "recv  multi-3.5MiB.bin" in log and "sent  queued-4.5MiB.bin" in log, "terminal log lines")
+    print(f"e2e: live server: {refused} refusal checks ({remote}); uploads 0 B / 70 KB / 3.5 MiB (4 chunks) / traversal / "
+          f"reserved / duplicate names in {up_secs:.1f} s; 4.5 MiB download (5 chunks) in {dn_secs:.1f} s; one-time direct "
+          f"link; console drop; texts both ways; terminal and SVG QR codes decode{big_note}{mem_note}")
+
+    # ---- Ctrl+C (SIGINT / CTRL_BREAK): .part deleted, clean exit
+    b2 = Beam(exe, ["--bind", "127.0.0.1", "-o", inbox], tmp)
+    p2 = Client(b2.port, b2.K)
+    st, _, _ = p2.req("POST", "/api/up", p2.seal(R.KIND_UPLOAD, struct.pack("<Q", 9) + os.urandom(4) + b"x.bin"))
+    check(st == 200 and any(f.endswith(".part") for f in inbox_files(inbox)), "second server: .part present")
+    p2.close()
+    try:
+        b2.p.send_signal(signal.CTRL_BREAK_EVENT if os.name == "nt" else signal.SIGINT)
+        sent = True
+    except OSError:  # Windows without a console to share (some CI runners)
+        sent = False
+    if sent:
+        code, log = b2.wait()
+        check(code == 0 and "1 unfinished .part file(s)" in log and not any(f.endswith(".part") for f in inbox_files(inbox)),
+              f"Ctrl+C: exit 0, .part deleted (exit {code})")
+        print("e2e: Ctrl+C / CTRL_BREAK: clean exit, keys wiped, unfinished .part deleted")
+    else:
+        Client(b2.port, b2.K, H=b2.H).req("POST", "/api/host/stop")
+        code, log = b2.wait()
+        check(code == 0 and not any(f.endswith(".part") for f in inbox_files(inbox)), "stop: .part deleted")
+        print("e2e: no console to send CTRL_BREAK to: stopped from the console instead, .part deleted")
+
+    # ---- plain mode: the badge, and transfers without AEAD
+    b3 = Beam(exe, ["--bind", "127.0.0.1", "--plain", "--ascii", "-o", inbox], tmp)
+    check(any("PLAIN LAN mode" in ln for ln in b3.lines), "terminal states plain mode")
+    rows = [ln[2:] for ln in b3.lines if len(ln) >= 2 + 2 * 21 and ln.startswith("  ") and set(ln[2:]) <= {" ", "#"}]
+    asc = [[1 if r[2 * i:2 * i + 2] == "##" else 0 for i in range(len(r) // 2)] for r in rows]
+    size = len(asc[0]) - 4
+    check(len(asc) == size + 4 and qr_decode.decode([r[2:2 + size] for r in asc[2:2 + size]]).decode() == b3.phone_url,
+          "--ascii QR code decodes to the phone URL")
+    p3 = Client(b3.port, b3.K)
+    check(p3.mode == "plain", "hello reports plain mode")
+    check(p3.raw("GET", "/api/state?v=0&m=0")[0] == 401, "plain mode still requires authentication")
+    st, j = p3.upload("plain.bin", b"plain payload")
+    check(st == 200 and open(os.path.join(inbox, "plain.bin"), "rb").read() == b"plain payload", "plain upload")
+    h3 = Client(b3.port, b3.K, H=b3.H)
+    h3.req("POST", "/api/host/stop")
+    b3.wait()
+    shutil.rmtree(tmp, ignore_errors=True)
+    print("e2e: --plain: authenticated, unencrypted transfers; --ascii QR code decodes")
+
+
+def find_js(choice):
+    for c in ([choice] if choice else ["bun", "node"]):
+        p = shutil.which(c)
+        if p:
+            return p
+    return None
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--cli")
+    ap.add_argument("--kat")
+    ap.add_argument("--wasm")
+    ap.add_argument("--js")
+    ap.add_argument("--require-js", action="store_true")
+    ap.add_argument("--big-mib", type=int, default=0, help="also download a file of this many MiB (memory check)")
+    a = ap.parse_args()
+    for k in ("cli", "kat", "wasm"):
+        if getattr(a, k):
+            setattr(a, k, os.path.abspath(getattr(a, k)))
+    check_reference()
+    if a.kat:
+        check_kat(a.kat)
+        check_qr(a.kat)
+    if a.wasm:
+        check_wasm(a.wasm, find_js(a.js), a.require_js)
+    if a.cli:
+        check_server(a.cli, a.big_mib)
+    print(f"e2e: PASS ({checks} checks)")
+
+
+if __name__ == "__main__":
+    main()
