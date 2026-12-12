@@ -65,7 +65,14 @@ const COPY = {
     openFolder: '打开文件夹',
     folderFail: '打不开收件文件夹',
     previewFail: '无法显示这张图片',
-    previewGone: '这个文件已经不在收件文件夹里了'
+    previewGone: '这个文件已经不在收件文件夹里了',
+    pickMedia: '照片 / 视频',
+    pickAny: '其他文件',
+    pickCam: '拍照',
+    reveal: '打开位置',
+    revealFail: '打不开文件所在的文件夹',
+    tooBigPreview: '文件太大，不在浏览器里预览：请点「打开位置」，用本机程序打开',
+    playFail: '浏览器播放不了这个文件：请点「打开位置」，用本机播放器打开'
   },
   en: {
     themeDark: 'Dark', themeLight: 'Light',
@@ -118,7 +125,14 @@ const COPY = {
     openFolder: 'Open folder',
     folderFail: 'Could not open the inbox folder',
     previewFail: 'Could not show this image',
-    previewGone: 'The file is no longer in the inbox folder'
+    previewGone: 'The file is no longer in the inbox folder',
+    pickMedia: 'Photos & videos',
+    pickAny: 'Any file',
+    pickCam: 'Take photo',
+    reveal: 'Show in folder',
+    revealFail: 'Could not show the file in its folder',
+    tooBigPreview: 'Too large to preview in the browser: use Show in folder and open it with an app',
+    playFail: 'The browser cannot play this file: use Show in folder and open it with a player'
   }
 };
 
@@ -624,15 +638,33 @@ function renderOutStates() {
   }
 }
 
-// ---- received files (console): images previewed through /api/host/in/<id> ----
+// ---- received files (console): previews through /api/host/in/<id>, Show in folder ----
 let inFiles = [];
 let inSig = '';
-const IMAGE_EXT = /\.(png|jpe?g|webp|gif|bmp|avif|ico)$/i; // the server's inline allow-list
-const PREVIEW_AUTO = 25 * 1048576; // larger images load only when asked
-const inPreviews = new Map(); // file id -> { url, promise, failed, img }
-let lbUrl = '', lbReturn = null;
+// The server's inline allow-list by kind, with the largest file the browser previews.
+const KINDS = [
+  { kind: 'image', re: /\.(png|jpe?g|webp|gif|bmp|avif|ico)$/i, type: /^image\//, max: Infinity },
+  { kind: 'video', re: /\.(mp4|m4v|webm|mov|ogv)$/i, type: /^video\//, max: 128 * 1048576 },
+  { kind: 'audio', re: /\.(mp3|m4a|wav|ogg|flac|aac)$/i, type: /^audio\//, max: 64 * 1048576 },
+  { kind: 'pdf', re: /\.pdf$/i, type: /^application\/pdf$/, max: 64 * 1048576 },
+  { kind: 'text', re: /\.(txt|md|log|json|csv|ya?ml|toml|ini|conf|c|h|py|js|ts|css|sh)$/i, type: /^text\/plain\b/, max: 2 * 1048576 }
+];
+const THUMB_AUTO = 25 * 1048576; // larger images load only when asked
+const inPreviews = new Map(); // image id -> { url, promise, failed, img }
+let lb = null; // the lightbox's content: { kind, url, own, shared }
+let lbSeq = 0;
+let lbReturn = null;
 
-const previewable = f => f.st === 'ok' && IMAGE_EXT.test(f.name);
+const kindOf = f => (f.st === 'ok' && KINDS.find(k => k.re.test(f.name))) || null;
+
+// The received file as a Blob, refused unless its type is the one of its kind.
+async function fetchIn(f, k) {
+  const r = await api('GET', `/api/host/in/${f.id}`);
+  if (!r.ok) throw await httpError(r);
+  const blob = await r.blob();
+  if (!k.type.test(blob.type)) throw new Error('type');
+  return blob;
+}
 
 function previewEntry(id) {
   let p = inPreviews.get(id);
@@ -643,17 +675,14 @@ function previewEntry(id) {
   return p;
 }
 
-// The image as a blob: URL, fetched once with the console's credentials.
+// An image as a blob: URL, fetched once with the console's credentials (thumbnail and lightbox).
 function preview(f) {
   const p = previewEntry(f.id);
   if (p.url) return Promise.resolve(p.url);
   if (!p.promise) {
     p.failed = false;
     p.promise = (async () => {
-      const r = await api('GET', `/api/host/in/${f.id}`);
-      if (!r.ok) throw await httpError(r);
-      const blob = await r.blob();
-      if (!blob.type.startsWith('image/')) throw new Error('type');
+      const blob = await fetchIn(f, KINDS[0]);
       if (inPreviews.get(f.id) !== p || stopped) return ''; // dropped meanwhile
       p.url = URL.createObjectURL(blob);
       if (p.img) p.img.src = p.url;
@@ -676,18 +705,53 @@ function dropPreviews(keep) {
   }
 }
 
+// Shows a received file in the page: <img>, <video>, <audio>, a PDF in an <iframe>, or text
+// set with textContent (never parsed as HTML). Video, audio, PDF and text are fetched for the
+// lightbox only and released when it closes.
 async function openLightbox(f) {
-  let url;
-  try {
-    url = await preview(f);
-  } catch (e) {
-    flash(e.status === 404 || e.status === 410 ? t('previewGone') : t('previewFail'));
+  const k = kindOf(f);
+  if (!k) return;
+  if (f.size > k.max) {
+    flash(t('tooBigPreview'));
     return;
   }
-  if (!url || stopped) return;
-  lbUrl = url;
-  $('lb-img').src = url;
-  $('lb-img').alt = f.name;
+  const seq = ++lbSeq; // the last click wins: an earlier fetch that ends later is dropped
+  let url = '', text = '';
+  try {
+    if (k.kind === 'image') url = await preview(f);
+    else {
+      const blob = await fetchIn(f, k);
+      if (k.kind === 'text') text = await blob.text();
+      url = URL.createObjectURL(blob);
+    }
+  } catch (e) {
+    if (seq === lbSeq) flash(e.status === 404 || e.status === 410 ? t('previewGone') : t('previewFail'));
+    return;
+  }
+  if (!url || stopped || seq !== lbSeq) {
+    if (url && k.kind !== 'image') URL.revokeObjectURL(url);
+    return;
+  }
+  closeLightbox(); // never two at once
+  lb = { kind: k.kind, url, own: k.kind !== 'image', shared: false };
+  if (k.kind === 'image') {
+    $('lb-img').src = url;
+    $('lb-img').alt = f.name;
+    $('lb-img').hidden = false;
+  } else if (k.kind === 'video' || k.kind === 'audio') {
+    const m = $(k.kind === 'video' ? 'lb-video' : 'lb-audio');
+    m.src = url;
+    m.hidden = false;
+  } else if (k.kind === 'pdf') {
+    const frame = el('iframe', 'lb-pdf');
+    frame.title = f.name;
+    frame.src = url;
+    $('lb-frame').append(frame);
+    $('lb-frame').hidden = false;
+  } else {
+    $('lb-text').textContent = text;
+    $('lb-text').hidden = false;
+  }
   $('lb-name').textContent = f.name;
   $('lb-size').textContent = fmtSize(f.size);
   lbReturn = document.activeElement;
@@ -698,10 +762,35 @@ async function openLightbox(f) {
 function closeLightbox() {
   if ($('lightbox').hidden) return;
   $('lightbox').hidden = true;
+  for (const id of ['lb-video', 'lb-audio']) { // stop sound and picture at once
+    const m = $(id);
+    m.pause();
+    m.removeAttribute('src');
+    m.load();
+    m.hidden = true;
+  }
   $('lb-img').removeAttribute('src');
-  lbUrl = '';
+  $('lb-img').hidden = true;
+  $('lb-text').textContent = '';
+  $('lb-text').hidden = true;
+  $('lb-frame').textContent = ''; // removes the PDF frame
+  $('lb-frame').hidden = true;
+  if (lb && lb.own) {
+    const url = lb.url;
+    // a copy opened in another tab may still read it for a while
+    if (lb.shared) setTimeout(() => URL.revokeObjectURL(url), 600000);
+    else URL.revokeObjectURL(url);
+  }
+  lb = null;
   if (lbReturn && lbReturn.isConnected) lbReturn.focus();
   lbReturn = null;
+}
+
+// Selects the file in Explorer / Finder (its folder on Linux). The server uses its own path.
+async function revealIn(f) {
+  const r = await api('POST', `/api/host/in/${f.id}/reveal`).catch(() => null);
+  if (r && r.ok) return;
+  flash(r && (r.status === 404 || r.status === 410) ? t('previewGone') : t('revealFail'));
 }
 
 function renderIn() {
@@ -733,24 +822,24 @@ function renderIn() {
       bar.style.width = (f.size ? f.got * 100 / f.size : 0).toFixed(1) + '%';
     }
     li.append(bar);
-    if (previewable(f)) {
-      if (f.size <= PREVIEW_AUTO) {
-        const p = previewEntry(f.id);
-        const img = el('img', 'thumb');
-        img.alt = '';
-        img.width = 56;
-        img.height = 56;
-        img.addEventListener('click', () => openLightbox(f));
-        img.addEventListener('error', () => { img.hidden = true; }); // not a decodable image after all
-        p.img = img;
-        if (p.url) img.src = p.url;
-        else if (p.failed) img.hidden = true;
-        else if (!p.promise) preview(f).catch(() => {});
-        li.classList.add('has-thumb');
-        li.append(img);
-      }
-      top.append(button(t('view'), 'btn small', () => openLightbox(f)));
+    const k = kindOf(f);
+    if (k && k.kind === 'image' && f.size <= THUMB_AUTO) {
+      const p = previewEntry(f.id);
+      const img = el('img', 'thumb');
+      img.alt = '';
+      img.width = 56;
+      img.height = 56;
+      img.addEventListener('click', () => openLightbox(f));
+      img.addEventListener('error', () => { img.hidden = true; }); // not a decodable image after all
+      p.img = img;
+      if (p.url) img.src = p.url;
+      else if (p.failed) img.hidden = true;
+      else if (!p.promise) preview(f).catch(() => {});
+      li.classList.add('has-thumb');
+      li.append(img);
     }
+    if (k) top.append(button(t('view'), 'btn small', () => openLightbox(f)));
+    if (f.st === 'ok') top.append(button(t('reveal'), 'btn small', () => revealIn(f)));
     main.append(top, meta);
     li.append(main);
     ul.append(li);
@@ -965,7 +1054,8 @@ function shutdown() {
   $('qr').removeAttribute('src');
   closeLightbox();
   dropPreviews();
-  for (const id of ['file', 'text', 'send-text', 'clip-send', 'stop', 'open-inbox']) $(id).disabled = true;
+  for (const id of ['file', 'file-media', 'file-any', 'file-cam', 'text', 'send-text', 'clip-send', 'stop', 'open-inbox'])
+    $(id).disabled = true;
   banner(t('stopped'), 'stopped', 'info');
 }
 
@@ -974,10 +1064,13 @@ function bindUi() {
   $('btn-zh').addEventListener('click', () => { ui.lang = 'zh'; renderChrome(); });
   $('btn-en').addEventListener('click', () => { ui.lang = 'en'; renderChrome(); });
   $('btn-theme').addEventListener('click', () => { ui.theme = ui.theme === 'light' ? 'dark' : 'light'; renderChrome(); });
-  $('file').addEventListener('change', e => {
-    enqueue(Array.from(e.target.files || []));
-    e.target.value = '';
-  });
+  // the console's drop zone, and the phone's photo picker, any file and camera: one upload queue
+  for (const id of ['file', 'file-media', 'file-any', 'file-cam']) {
+    $(id).addEventListener('change', e => {
+      enqueue(Array.from(e.target.files || []));
+      e.target.value = '';
+    });
+  }
   $('send-text').addEventListener('click', sendText);
   $('text').addEventListener('keydown', e => {
     if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
@@ -986,14 +1079,26 @@ function bindUi() {
     }
   });
   $('lb-close').addEventListener('click', closeLightbox);
-  $('lb-open').addEventListener('click', () => { if (lbUrl) window.open(lbUrl, '_blank', 'noopener'); });
+  $('lb-open').addEventListener('click', () => {
+    if (!lb) return;
+    lb.shared = true;
+    window.open(lb.url, '_blank', 'noopener');
+  });
   $('lightbox').addEventListener('click', e => { if (e.target === $('lightbox')) closeLightbox(); });
   $('lb-img').addEventListener('error', () => {
-    if (!$('lightbox').hidden && lbUrl) {
+    if (lb && lb.kind === 'image') {
       closeLightbox();
       flash(t('previewFail'));
     }
   });
+  for (const id of ['lb-video', 'lb-audio']) { // a codec this browser lacks (HEVC .mov, ...)
+    $(id).addEventListener('error', () => {
+      if (lb && $(id).getAttribute('src')) {
+        closeLightbox();
+        flash(t('playFail'));
+      }
+    });
+  }
   document.addEventListener('keydown', e => { if (e.key === 'Escape') closeLightbox(); });
   // a phone back from sleep, another app or a dropped Wi-Fi resyncs at once
   document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') kickPoll(); });
@@ -1020,6 +1125,8 @@ function bindUi() {
 async function main() {
   bindUi();
   $('phone-hero').hidden = isHost;
+  $('drop').hidden = !isHost; // phones get the photo picker, any file and the camera instead
+  $('pick').hidden = isHost;
   renderChrome();
   if (!K64) {
     banner(t('noKey'), 'fatal');

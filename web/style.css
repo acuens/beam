@@ -180,6 +180,20 @@ code.url {
 .drop:hover, .drop.over { border-color: var(--accent); background: var(--card-hover); }
 .drop input { position: absolute; width: 1px; height: 1px; opacity: 0; overflow: hidden; }
 .drop-main { font-size: 17px; color: var(--fg); }
+/* phone: the system photo picker, any file, the camera */
+.pick { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.pick-btn {
+  position: relative; display: flex; align-items: center; justify-content: center;
+  min-height: 48px; padding: 12px 14px; text-align: center; cursor: pointer;
+  font-size: 16px; color: var(--fg); background: var(--ctrl-bg);
+  border: 1px solid var(--line); border-radius: 10px;
+}
+.pick-btn.primary {
+  grid-column: 1 / -1; min-height: 60px; font-size: 18px;
+  color: var(--bg); background: var(--fg); border-color: var(--fg);
+}
+.pick-btn input { position: absolute; width: 1px; height: 1px; opacity: 0; overflow: hidden; }
+.pick-btn:focus-within { outline: 2px solid var(--accent); outline-offset: 2px; }
 .drop-sub { font-size: 13px; color: var(--fg-muted); }
 body.dragging .drop { border-color: var(--accent); }
 
@@ -237,6 +251,14 @@ textarea::placeholder { color: var(--fg-muted); }
 }
 .lb-panel { display: flex; flex-direction: column; align-items: center; gap: 12px; max-width: 100%; }
 .lb-img { display: block; max-width: 92vw; max-height: 82vh; object-fit: contain; border-radius: 6px; }
+.lb-video { display: block; max-width: 92vw; max-height: 82vh; border-radius: 6px; background: #000; }
+.lb-audio { display: block; width: min(92vw, 560px); }
+.lb-pdf { display: block; width: min(92vw, 960px); height: 82vh; border: 0; border-radius: 6px; background: #fff; }
+.lb-text {
+  width: min(92vw, 960px); max-height: 82vh; overflow: auto; padding: 14px 16px; border-radius: 6px;
+  font-size: 13px; line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere;
+  background: var(--bg); color: var(--fg);
+}
 .lb-bar {
   display: flex; align-items: center; justify-content: center; gap: 10px; flex-wrap: wrap;
   font-size: 14px; color: #f0eee8;

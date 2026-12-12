@@ -40,7 +40,8 @@
 #define FILE_BUF (256u * 1024u)
 
 static const char CSP[] = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; "
-                          "img-src 'self' data: blob:; connect-src 'self'; base-uri 'none'; form-action 'none';";
+                          "img-src 'self' data: blob:; media-src blob:; frame-src blob:; connect-src 'self'; "
+                          "base-uri 'none'; form-action 'none';";
 
 /* ---------------------------------------------------------------- state */
 
@@ -1554,19 +1555,45 @@ static void host_del(conn *c, req *r, uint32_t id)
     respond_json(c, r, found ? 200 : 410, found ? "{\"ok\":1}" : "{\"err\":\"file\"}");
 }
 
-/* Raster image types a browser may show inline. Anything else, SVG and HTML above all
-   (they can carry script), is only ever sent as an attachment. */
-static const char *image_type(const char *name)
+/* Types a browser may show inline: raster images, video, audio, PDF, and plain text (code
+   and markup-free formats as text/plain). Anything else, SVG, HTML and XML above all (they
+   can carry script), is only ever sent as an attachment. */
+static const char *inline_type(const char *name)
 {
-    static const char *const map[][2] = {{".png", "image/png"},   {".jpg", "image/jpeg"}, {".jpeg", "image/jpeg"},
-                                         {".webp", "image/webp"}, {".gif", "image/gif"},  {".bmp", "image/bmp"},
-                                         {".avif", "image/avif"}, {".ico", "image/x-icon"}};
+    static const char txt[] = "text/plain; charset=utf-8";
+    static const char *const map[][2] = {
+        {".png", "image/png"},        {".jpg", "image/jpeg"},       {".jpeg", "image/jpeg"},  {".webp", "image/webp"},
+        {".gif", "image/gif"},        {".bmp", "image/bmp"},        {".avif", "image/avif"},  {".ico", "image/x-icon"},
+        {".mp4", "video/mp4"},        {".m4v", "video/mp4"},        {".webm", "video/webm"},  {".mov", "video/quicktime"},
+        {".ogv", "video/ogg"},        {".mp3", "audio/mpeg"},       {".m4a", "audio/mp4"},    {".wav", "audio/wav"},
+        {".ogg", "audio/ogg"},        {".flac", "audio/flac"},      {".aac", "audio/aac"},    {".pdf", "application/pdf"},
+        {".txt", txt}, {".md", txt}, {".log", txt}, {".json", txt}, {".csv", txt}, {".yml", txt}, {".yaml", txt},
+        {".toml", txt}, {".ini", txt}, {".conf", txt}, {".c", txt}, {".h", txt}, {".py", txt}, {".js", txt},
+        {".ts", txt}, {".css", txt}, {".sh", txt}};
     const char *dot = strrchr(name, '.');
     size_t i;
     if (!dot) return NULL;
     for (i = 0; i < sizeof map / sizeof map[0]; i++)
         if (ieq(dot, map[i][0])) return map[i][1];
     return NULL;
+}
+
+/* A completed received file: its sanitized name, its path inside the inbox and the size it
+   was received with. 0, or -1 if there is no such completed file. */
+static int in_lookup(uint32_t id, char *name, char *path, uint64_t *size)
+{
+    in_t *f;
+    int found = 0;
+    plat_mutex_lock(&G.lock);
+    f = find_in(id);
+    if (f && f->st == 1) {
+        memcpy(name, f->name, BEAM_NAME_MAX + 1);
+        path_join(path, G.inbox, name);
+        *size = f->size;
+        found = 1;
+    }
+    plat_mutex_unlock(&G.lock);
+    return found ? 0 : -1;
 }
 
 /* GET /api/host/in/<id>: a received file, for the console's preview. Only files whose
@@ -1577,19 +1604,8 @@ static void host_in_file(conn *c, req *r, uint32_t id)
     const char *type;
     uint64_t want = 0, size, sent = 0;
     uint8_t *buf;
-    in_t *f;
     bfile fd;
-    int found = 0;
-    plat_mutex_lock(&G.lock);
-    f = find_in(id);
-    if (f && f->st == 1) {
-        memcpy(name, f->name, sizeof name);
-        path_join(path, G.inbox, name);
-        want = f->size;
-        found = 1;
-    }
-    plat_mutex_unlock(&G.lock);
-    if (!found) {
+    if (in_lookup(id, name, path, &want)) {
         respond_err(c, r, 404, "file");
         return;
     }
@@ -1599,7 +1615,7 @@ static void host_in_file(conn *c, req *r, uint32_t id)
         respond_err(c, r, 410, "file");
         return;
     }
-    type = image_type(name);
+    type = inline_type(name);
     extra[0] = 0;
     if (!type) attachment_header(name, extra, sizeof extra);
     buf = (uint8_t *)malloc(FILE_BUF);
@@ -1624,6 +1640,24 @@ static void host_in_file(conn *c, req *r, uint32_t id)
 static void host_inbox_open(conn *c, req *r)
 {
     if (plat_open_dir(G.inbox)) respond_err(c, r, 500, "open");
+    else respond_json(c, r, 200, "{\"ok\":1}");
+}
+
+/* POST /api/host/in/<id>/reveal: selects a received file in the file manager (never opens
+   or runs it). The path is the inbox's own; nothing comes from the client but the id. */
+static void host_in_reveal(conn *c, req *r, uint32_t id)
+{
+    char name[BEAM_NAME_MAX + 1], path[PATH_CAP];
+    uint64_t want = 0, size;
+    if (in_lookup(id, name, path, &want)) {
+        respond_err(c, r, 404, "file");
+        return;
+    }
+    if (plat_file_size(path, &size) || size != want) {
+        respond_err(c, r, 410, "file");
+        return;
+    }
+    if (plat_reveal_file(path, G.inbox)) respond_err(c, r, 500, "open");
     else respond_json(c, r, 200, "{\"ok\":1}");
 }
 
@@ -1840,6 +1874,8 @@ static void handle(conn *c, req *r)
     else if (!strcmp(p, "/api/host/add") && post) host_add(c, r);
     else if (starts(p, "/api/host/del/") && post && !parse_u32(p + 14, &a, &e) && !*e) host_del(c, r, a);
     else if (starts(p, "/api/host/in/") && get && !parse_u32(p + 13, &a, &e) && !*e) host_in_file(c, r, a);
+    else if (starts(p, "/api/host/in/") && post && !parse_u32(p + 13, &a, &e) && !strcmp(e, "/reveal"))
+        host_in_reveal(c, r, a);
     else if (!strcmp(p, "/api/host/inbox/open") && post) host_inbox_open(c, r);
     else if (!strcmp(p, "/api/host/clip/send") && post) host_clip_send(c, r);
     else if (starts(p, "/api/host/clip/set/") && post && !parse_u32(p + 19, &a, &e) && !*e) host_clip_set(c, r, a);

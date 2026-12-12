@@ -17,7 +17,7 @@ WASM_EXPORTS = {"memory", "beam_wasm_io", "beam_wasm_io_cap", "beam_wasm_key", "
                 "beam_wasm_seal_chunk", "beam_wasm_open_chunk", "beam_wasm_seal_msg", "beam_wasm_open_msg",
                 "beam_wasm_wipe", "beam_wasm_selftest"}
 CSP = ("default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data: blob:; "
-       "connect-src 'self'; base-uri 'none'; form-action 'none';")
+       "media-src blob:; frame-src blob:; connect-src 'self'; base-uri 'none'; form-action 'none';")
 COLORS = {
     "light": {"--bg": "#faf8f4", "--page-bg": "#f1ede5", "--fg": "#181715", "--accent": "#a84c12"},
     "dark": {"--bg": "#111315", "--page-bg": "#0b0d0e", "--fg": "#f0eee8", "--accent": "#d68a50"},
@@ -99,6 +99,14 @@ def audit_web(d):
 
     m = re.search(r'<meta http-equiv="Content-Security-Policy" content="([^"]*)">', html)
     check(m is not None and m.group(1) == CSP, "index.html: the CSP is exactly the required policy")
+    # the HTTP header sent by the server is the same policy
+    server_c = open(os.path.join(os.path.dirname(os.path.abspath(d)), "src", "net", "server.c"), encoding="utf-8").read()
+    sm = re.search(r"static const char CSP\[\] = ((?:\s*\"[^\"]*\")+);", server_c)
+    check(sm is not None and "".join(re.findall(r"\"([^\"]*)\"", sm.group(1))) == CSP, "server.c: the CSP header equals the page's")
+    # phones: the system photo picker, any file, the camera
+    for want in ('id="file-media" accept="image/*,video/*" multiple', 'id="file-any" multiple',
+                 'id="file-cam" accept="image/*" capture="environment"'):
+        check(want in html, f"index.html: phone picker <input {want}>")
     check(html.index("Content-Security-Policy") < min(html.index("<link"), html.index("<script")), "CSP before any resource")
     for bad in ("unsafe-inline", "'unsafe-eval'", "unsafe-hashes", "strict-dynamic"):
         check(bad not in html, f"index.html contains {bad}")

@@ -430,6 +430,35 @@ def check_previews(b, phone, host, inbox):
           h.get("content-disposition", "").startswith("attachment;"), "SVG: application/octet-stream, attachment")
     st, h, _ = host.req("GET", f"/api/host/in/{ids['PHOTO.JPEG']}")
     check(st == 200 and h["content-type"] == "image/jpeg", "upper-case .JPEG is an image/jpeg")
+    # video, audio, PDF and plain text inline; HTML, SVG and unknown types only as attachments
+    others = {"clip.mp4": ("video/mp4", b"\x00\x00\x00\x18ftypmp42"), "song.mp3": ("audio/mpeg", b"ID3\x04"),
+              "paper.pdf": ("application/pdf", b"%PDF-1.4\n%%EOF\n"),
+              "notes.txt": ("text/plain; charset=utf-8", "笔记 <b>not html</b>\n".encode()),
+              "page.html": (None, b"<script>alert(1)</script>"), "data.bin": (None, os.urandom(64))}
+    for name, (_, data) in others.items():
+        st, j = phone.upload(name, data)
+        check(st == 200 and j.get("done") == 1, f"upload {name}")
+    ids.update({f["name"]: f["id"] for f in host.state()["in"] if f["st"] == "ok"})
+    for name, (want, data) in others.items():
+        st, h, body = host.req("GET", f"/api/host/in/{ids[name]}")
+        if want:
+            check(st == 200 and h["content-type"] == want and body == data and "content-disposition" not in h,
+                  f"{name}: inline {want} ({h.get('content-type')})")
+        else:
+            check(st == 200 and h["content-type"] == "application/octet-stream" and body == data and
+                  h.get("content-disposition", "").startswith("attachment;"), f"{name}: only as an attachment")
+    # POST /api/host/in/<id>/reveal: console only; the success case is not run here, as it
+    # would open a file manager window on the desktop (it is checked on a headless Linux)
+    st, _, body = phone.req("POST", f"/api/host/in/{ids['notes.txt']}/reveal")
+    check(st == 403 and json.loads(body)["err"] == "host", "a phone revealing a received file: 403 host")
+    check(phone.raw("POST", f"/api/host/in/{ids['notes.txt']}/reveal")[0] == 401, "reveal without authentication: 401")
+    st, _, body = host.req("POST", "/api/host/in/999999/reveal")
+    check(st == 404 and json.loads(body)["err"] == "file", "reveal of an unknown received file: 404")
+    check(host.req("GET", f"/api/host/in/{ids['notes.txt']}/reveal")[0] == 404, "reveal is POST only")
+    for name in others:
+        os.unlink(os.path.join(inbox, name))
+    st, _, body = host.req("POST", f"/api/host/in/{ids['notes.txt']}/reveal")
+    check(st == 410 and json.loads(body)["err"] == "file", "reveal of a file deleted on disk: 410 file")
     st, _, body = phone.req("GET", f"/api/host/in/{ids['pixel.png']}")
     check(st == 403 and json.loads(body)["err"] == "host", "a phone reading a received file: 403 host")
     check(phone.raw("GET", f"/api/host/in/{ids['pixel.png']}")[0] == 401, "without authentication: 401")
@@ -442,8 +471,9 @@ def check_previews(b, phone, host, inbox):
     check(st == 410 and json.loads(body)["err"] == "file", "received file deleted on disk: 410 file")
     for name in ("drawing.svg", "PHOTO.JPEG"):
         os.unlink(os.path.join(inbox, name))
-    print("e2e: console previews: PNG inline (image/png, same bytes), SVG and other types only as attachments, "
-          "403 for phones, 410 once deleted on disk; inbox/open refused to phones")
+    print("e2e: console previews: PNG, JPEG, MP4, MP3, PDF and text inline with their types (same bytes); HTML, SVG "
+          "and .bin only as attachments; 403 for phones, 410 once deleted on disk; inbox/open and reveal refused to "
+          "phones, reveal 404 / 410")
 
 
 def check_out_sync(exe, tmp):

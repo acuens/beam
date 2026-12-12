@@ -148,7 +148,8 @@ Memory stays bounded: each side holds one chunk (about 1 MiB) at a time.
 | `GET /d/<token>/<name>` | token | | the file, unencrypted, `Content-Disposition: attachment` |
 | `GET /api/host/info` | console | | addresses, port, inbox, mode (JSON) |
 | `GET /api/host/qr.svg?ip=<a.b.c.d>` | console | | the phone URL for that address as an SVG QR code |
-| `GET /api/host/in/<id>` | console | | a received file (upload complete, still of the received size in the inbox, else 404 / 410): `.png .jpg .jpeg .webp .gif .bmp .avif .ico` inline with their image type, anything else (SVG and HTML included) as `application/octet-stream` with `Content-Disposition: attachment` |
+| `GET /api/host/in/<id>` | console | | a received file (upload complete, still of the received size in the inbox, else 404 / 410), inline with its type for images `.png .jpg .jpeg .webp .gif .bmp .avif .ico`, video `.mp4 .m4v .webm .mov .ogv`, audio `.mp3 .m4a .wav .ogg .flac .aac`, `.pdf`, and as `text/plain; charset=utf-8` for `.txt .md .log .json .csv .yml .yaml .toml .ini .conf .c .h .py .js .ts .css .sh`; anything else (SVG, HTML, XHTML, XML, executables, archives...) as `application/octet-stream` with `Content-Disposition: attachment` |
+| `POST /api/host/in/<id>/reveal` | console | | selects that received file in the file manager (Windows `explorer.exe /select,`, macOS `open -R`, Linux: its folder); never opens or runs the file; no path from the client; 404 / 410 as above, 500 `{"err":"open"}` if the file manager cannot be started |
 | `POST /api/host/inbox/open` | console | | shows the inbox folder in the file manager (Windows `explore`, `open`, `xdg-open`); no path is taken from the client; 500 `{"err":"open"}` if that fails |
 | `POST /api/host/add` | console | the file; `X-Beam-Name: <percent-encoded name>` | `{"id":N}` |
 | `POST /api/host/del/<id>` | console | | `{"ok":1}` |

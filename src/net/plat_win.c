@@ -551,6 +551,45 @@ int plat_open_dir(const char *dir)
     return r > 32 ? 0 : -1;
 }
 
+int plat_reveal_file(const char *path, const char *dir)
+{
+    wchar_t *w = wide(path), exe[MAX_PATH + 16], *cmd;
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    DWORD a;
+    UINT n;
+    int ok = 0;
+    (void)dir;
+    if (!w) return -1;
+    a = GetFileAttributesW(w);
+    n = GetWindowsDirectoryW(exe, MAX_PATH);
+    /* an existing regular file, no quote that could end the /select argument */
+    if (a == INVALID_FILE_ATTRIBUTES || (a & FILE_ATTRIBUTE_DIRECTORY) || wcschr(w, L'"') || !n || n >= MAX_PATH) {
+        free(w);
+        return -1;
+    }
+    wcscat(exe, L"\\explorer.exe");
+    cmd = (wchar_t *)malloc((wcslen(exe) + wcslen(w) + 16) * sizeof(wchar_t));
+    if (cmd) {
+        /* explorer.exe itself, started directly (no cmd.exe): it selects the file, never runs it */
+        wcscpy(cmd, L"\"");
+        wcscat(cmd, exe);
+        wcscat(cmd, L"\" /select,\"");
+        wcscat(cmd, w);
+        wcscat(cmd, L"\"");
+        memset(&si, 0, sizeof si);
+        si.cb = sizeof si;
+        ok = CreateProcessW(exe, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
+        if (ok) {
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+        }
+        free(cmd);
+    }
+    free(w);
+    return ok ? 0 : -1;
+}
+
 static void (*stop_fn)(void);
 static volatile LONG stop_finished;
 

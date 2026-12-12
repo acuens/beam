@@ -46,15 +46,19 @@ start; `--no-encrypt` is the same as `--plain`.
    where received files go (the current directory, or `-o DIR`).
 2. Put the phone on the same network as the computer (or the computer on the phone's
    hotspot) and scan the QR code. The page opens in the phone's browser.
-3. On the phone: choose files to send, type or paste texts, download what the
-   computer offers. In the terminal, beam logs each transfer with its speed.
+3. On the phone: send files with "Photos & videos" (the system photo picker, several at
+   once), "Any file" (the file manager: PDF, ZIP, documents...) or "Take photo" (the
+   camera); type or paste texts; download what the computer offers. In the terminal,
+   beam logs each transfer with its speed.
 
 **Double-click on Windows** (or `beam --open` anywhere): the console opens in the
 default browser at `http://127.0.0.1:<port>/`. It shows a large QR code, every
 address of the computer (click one to switch the QR code; real Wi-Fi and Ethernet
 come first, VirtualBox, WSL, Docker, VPN and other virtual adapters last), the
 inbox path with an "Open folder" button, files received from the phone with their
-SHA-256 (images with a thumbnail and a full-size view), the text stream with
+SHA-256 (images with a thumbnail; images, video, audio, PDF and plain text viewable in
+the page; every file with "Show in folder", which selects it in Explorer or Finder),
+the text stream with
 "send this computer's clipboard" and "copy to this computer's clipboard", a drop
 zone for files to offer to the phone, and a button that stops beam safely. Started
 by a double-click, beam saves into `Downloads\beam` (or `beam-inbox` next to the

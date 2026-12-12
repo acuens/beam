@@ -2,7 +2,7 @@
 <html lang="zh-CN" data-theme="light">
 <head>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self'; base-uri 'none'; form-action 'none';">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data: blob:; media-src blob:; frame-src blob:; connect-src 'self'; base-uri 'none'; form-action 'none';">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="referrer" content="no-referrer">
 <meta name="color-scheme" content="light dark">
@@ -70,6 +70,20 @@
         <span class="drop-main" data-t="dropMain"></span>
         <span class="drop-sub" data-t="dropSub"></span>
       </label>
+      <div class="pick" id="pick" hidden>
+        <label class="pick-btn primary">
+          <input type="file" id="file-media" accept="image/*,video/*" multiple>
+          <span data-t="pickMedia"></span>
+        </label>
+        <label class="pick-btn">
+          <input type="file" id="file-any" multiple>
+          <span data-t="pickAny"></span>
+        </label>
+        <label class="pick-btn">
+          <input type="file" id="file-cam" accept="image/*" capture="environment">
+          <span data-t="pickCam"></span>
+        </label>
+      </div>
       <ul class="list" id="transfers"></ul>
     </section>
 
@@ -114,7 +128,11 @@
 
   <div class="lightbox" id="lightbox" role="dialog" aria-modal="true" aria-labelledby="lb-name" hidden>
     <div class="lb-panel">
-      <img class="lb-img" id="lb-img" alt="">
+      <img class="lb-img" id="lb-img" alt="" hidden>
+      <video class="lb-video" id="lb-video" controls playsinline hidden></video>
+      <audio class="lb-audio" id="lb-audio" controls hidden></audio>
+      <pre class="lb-text mono" id="lb-text" hidden></pre>
+      <div class="lb-frame" id="lb-frame" hidden></div>
       <div class="lb-bar">
         <span class="lb-name" id="lb-name"></span>
         <span class="lb-size tnum" id="lb-size"></span>

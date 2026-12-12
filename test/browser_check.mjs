@@ -58,6 +58,32 @@ function png(w, h) {
     chunk('IDAT', deflateSync(rows)), chunk('IEND', Buffer.alloc(0))]);
 }
 
+// A one-page PDF with a correct cross-reference table.
+function pdf() {
+  const text = 'BT /F1 24 Tf 40 70 Td (beam PDF preview) Tj ET';
+  const objs = ['<< /Type /Catalog /Pages 2 0 R >>', '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 144] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>',
+    `<< /Length ${text.length} >>\nstream\n${text}\nendstream`, '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>'];
+  let out = '%PDF-1.4\n';
+  const offs = [];
+  objs.forEach((o, i) => { offs.push(out.length); out += `${i + 1} 0 obj\n${o}\nendobj\n`; });
+  const xref = out.length;
+  out += `xref\n0 ${objs.length + 1}\n0000000000 65535 f \n` + offs.map(o => String(o).padStart(10, '0') + ' 00000 n \n').join('');
+  out += `trailer\n<< /Size ${objs.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
+  return Buffer.from(out, 'latin1');
+}
+// One second of a 440 Hz tone, 8 kHz 16-bit mono WAV.
+function wav(rate = 8000) {
+  const data = Buffer.alloc(rate * 2);
+  for (let i = 0; i < rate; i++) data.writeInt16LE(Math.round(8000 * Math.sin(2 * Math.PI * 440 * i / rate)), i * 2);
+  const h = Buffer.alloc(44);
+  h.write('RIFF', 0); h.writeUInt32LE(36 + data.length, 4); h.write('WAVE', 8); h.write('fmt ', 12);
+  h.writeUInt32LE(16, 16); h.writeUInt16LE(1, 20); h.writeUInt16LE(1, 22); h.writeUInt32LE(rate, 24);
+  h.writeUInt32LE(rate * 2, 28); h.writeUInt16LE(2, 32); h.writeUInt16LE(16, 34); h.write('data', 36);
+  h.writeUInt32LE(data.length, 40);
+  return Buffer.concat([h, data]);
+}
+
 const tmp = mkdtempSync(join(tmpdir(), 'beam-browser-'));
 const inbox = join(tmp, 'inbox'), dl = join(tmp, 'downloads'), profile = join(tmp, 'profile');
 for (const d of [inbox, dl, profile]) mkdirSync(d);
@@ -66,13 +92,21 @@ const files = {
   photo: join(tmp, 'photo 2.5MiB.jpg'),
   zh: join(tmp, '手机笔记 ✓.txt'),
   drop: join(tmp, 'dropped-from-desktop.bin'),
-  png: join(tmp, 'pixel 64.png')
+  png: join(tmp, 'pixel 64.png'),
+  pdf: join(tmp, 'paper.pdf'),
+  wav: join(tmp, 'tone.wav'),
+  bin: join(tmp, 'archive.bin')
 };
 writeFileSync(files.queued, randomBytes(3 * 1048576 + 4321));
 writeFileSync(files.photo, randomBytes(2.5 * 1048576));
-writeFileSync(files.zh, '这是手机上的笔记，经 beam_crypto.wasm 加密上传。\n');
+// the text preview must show this as text: no element, no script
+const noteText = '这是手机上的笔记，经 beam_crypto.wasm 加密上传。\n<img src=x onerror="window.__pwn=1"><b>not bold</b>\n';
+writeFileSync(files.zh, noteText);
 writeFileSync(files.drop, randomBytes(700000));
 writeFileSync(files.png, png(64, 64));
+writeFileSync(files.pdf, pdf());
+writeFileSync(files.wav, wav());
+writeFileSync(files.bin, randomBytes(4096));
 
 // ---- beam
 const beam = spawn(resolve(beamPath), ['--bind', '127.0.0.1', '-o', inbox, '-t', '来自电脑的预置消息 ✓', files.queued],
@@ -151,8 +185,8 @@ async function waitFor(p, expr, what, ms = 30000) {
   }
   fail(`${p.name}: timed out waiting for ${what}`);
 }
-async function setFiles(p, paths) {
-  const { result } = await p.send('Runtime.evaluate', { expression: "document.getElementById('file')" });
+async function setFiles(p, paths, id = 'file') {
+  const { result } = await p.send('Runtime.evaluate', { expression: `document.getElementById('${id}')` });
   await p.send('DOM.setFileInputFiles', { files: paths, objectId: result.objectId });
 }
 async function shot(p, file) {
@@ -207,7 +241,18 @@ check(await evaluate(phone, "[...document.querySelectorAll('#msgs .msg-text')].s
 await shot(phone, 'phone-light.png');
 
 // upload two files from the phone, encrypted chunk by chunk in the WASM module
-await setFiles(phone, [files.photo, files.zh]);
+check(await evaluate(phone, "getComputedStyle(document.getElementById('drop')).display === 'none' && getComputedStyle(document.getElementById('pick')).display === 'grid'"),
+  'phone: the drop zone is hidden, the three pickers are shown');
+check(await evaluate(phone, `(() => {
+  const m = document.getElementById('file-media'), a = document.getElementById('file-any'), c = document.getElementById('file-cam');
+  return m.accept === 'image/*,video/*' && m.multiple && !a.hasAttribute('accept') && a.multiple &&
+    c.accept === 'image/*' && c.getAttribute('capture') === 'environment' && !c.multiple;
+})()`), 'pickers: photos & videos (image/*,video/*, multiple), any file (no accept, multiple), camera (image/*, capture)');
+check(await evaluate(phone, "[...document.querySelectorAll('#pick .pick-btn')].every(b => b.getBoundingClientRect().height >= 44 && b.getBoundingClientRect().right <= window.innerWidth)"),
+  'pickers are at least 44 px high and inside the 390 px screen');
+check(await evaluate(phone, "document.getElementById('drop').hidden === true && !!document.getElementById('host').hidden"), 'phone view keeps the console parts hidden');
+await setFiles(phone, [files.photo], 'file-media');
+await setFiles(phone, [files.zh], 'file-any');
 await waitFor(phone, "document.querySelectorAll('#transfers .item-meta.ok').length === 2", 'both uploads acknowledged', 60000);
 const up1 = readFileSync(join(inbox, 'photo 2.5MiB.jpg')), up2 = readFileSync(join(inbox, '手机笔记 ✓.txt'));
 check(sha(up1) === sha(readFileSync(files.photo)) && sha(up2) === sha(readFileSync(files.zh)), 'uploaded files: SHA-256 equal');
@@ -241,8 +286,12 @@ check(await evaluate(desk, "document.querySelectorAll('#transfers .item').length
   'a finished drop leaves no duplicate row in the console\'s transfer list');
 
 // a PNG from the phone: a blob: thumbnail on the console, a lightbox closed by Esc and by the backdrop
-await setFiles(phone, [files.png]);
-await waitFor(phone, "document.querySelectorAll('#transfers .item-meta.ok').length === 3", 'PNG uploaded');
+await setFiles(phone, [files.png], 'file-cam');
+await waitFor(phone, "document.querySelectorAll('#transfers .item-meta.ok').length === 3", 'PNG uploaded through the camera input');
+await setFiles(phone, [files.pdf, files.wav, files.bin], 'file-any');
+await waitFor(phone, "document.querySelectorAll('#transfers .item-meta.ok').length === 6", 'PDF, WAV and .bin uploaded through "Any file"', 60000);
+for (const f of ['pixel 64.png', 'paper.pdf', 'tone.wav', 'archive.bin'])
+  check(sha(readFileSync(join(inbox, f))) === sha(readFileSync(join(tmp, f))), `${f}: SHA-256 equal`);
 await waitFor(desk, "[...document.querySelectorAll('#in img.thumb')].some(i => i.src.startsWith('blob:') && i.naturalWidth === 64)",
   'blob: thumbnail of the PNG on the console');
 check(await evaluate(desk, "[...document.querySelectorAll('#in .item.has-thumb')].some(li => li.textContent.includes('pixel 64.png') && li.querySelector('.item-top .btn'))"),
@@ -262,6 +311,45 @@ await evaluate(desk, "[...document.querySelectorAll('#in .item')].find(li => li.
 await waitFor(desk, "!document.getElementById('lightbox').hidden", 'View opens the lightbox');
 await evaluate(desk, "document.getElementById('lightbox').click(); true");
 check(await evaluate(desk, "document.getElementById('lightbox').hidden"), 'a click on the backdrop closes the lightbox');
+
+const rowButtons = name => evaluate(desk, `(() => { const li = [...document.querySelectorAll('#in .item')].find(li => li.querySelector('.item-name').textContent === ${JSON.stringify(name)}); return li ? [...li.querySelectorAll('.item-top .btn')].map(b => b.textContent) : null; })()`);
+await waitFor(desk, "document.querySelectorAll('#in .item-meta.ok').length === 6", 'console lists the six received files');
+check(await evaluate(desk, "[...document.querySelectorAll('#in .item')].every(li => !li.querySelector('.item-meta.ok') || [...li.querySelectorAll('.item-top .btn')].some(b => /^(打开位置|Show in folder)$/.test(b.textContent)))"),
+  'every completed received file has a Show in folder button');
+check(JSON.stringify(await rowButtons('archive.bin')) === JSON.stringify(['打开位置']) || JSON.stringify(await rowButtons('archive.bin')) === JSON.stringify(['Show in folder']),
+  'an unknown .bin has Show in folder and no View: ' + JSON.stringify(await rowButtons('archive.bin')));
+for (const f of ['pixel 64.png', 'paper.pdf', 'tone.wav', '手机笔记 ✓.txt'])
+  check((await rowButtons(f)).length === 2, `${f}: View and Show in folder`);
+check(await evaluate(desk, "getComputedStyle(document.getElementById('pick')).display === 'none' && getComputedStyle(document.getElementById('drop')).display !== 'none'"),
+  'console: the drop zone stays, no phone pickers');
+const view = name => evaluate(desk, `[...document.querySelectorAll('#in .item')].find(li => li.querySelector('.item-name').textContent === ${JSON.stringify(name)}).querySelector('.item-top .btn').click(), true`);
+const esc = async () => {
+  for (const type of ['keyDown', 'keyUp'])
+    await desk.send('Input.dispatchKeyEvent', { type, key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27, nativeVirtualKeyCode: 27 });
+  await waitFor(desk, "document.getElementById('lightbox').hidden", 'Esc closes the lightbox');
+};
+// PDF: an <iframe src="blob:"> in the lightbox, removed on close; a double click opens one
+await evaluate(desk, "{ const b = [...document.querySelectorAll('#in .item')].find(li => li.querySelector('.item-name').textContent === 'paper.pdf').querySelector('.item-top .btn'); b.click(); b.click(); } true");
+await waitFor(desk, "!document.getElementById('lightbox').hidden && (document.querySelector('#lb-frame iframe.lb-pdf') || {}).src?.startsWith('blob:')", 'PDF in an iframe from a blob: URL');
+await sleep(800);
+check(await evaluate(desk, "document.querySelectorAll('#lb-frame iframe').length === 1"), 'a double click on View opens one PDF frame');
+await shot(desk, 'console-pdf.png');
+await esc();
+check(await evaluate(desk, "document.querySelector('#lb-frame iframe') === null"), 'closing removes the PDF frame');
+// text: shown with textContent, the HTML in it stays text
+await view('手机笔记 ✓.txt');
+await waitFor(desk, "!document.getElementById('lightbox').hidden && !document.getElementById('lb-text').hidden", 'text in the lightbox');
+check(await evaluate(desk, `document.getElementById('lb-text').textContent === ${JSON.stringify(noteText)} && document.getElementById('lb-text').children.length === 0 && window.__pwn === undefined`),
+  'text preview: exact content, no element created from it, no script run');
+await esc();
+// audio: <audio src="blob:">, stopped and emptied on close
+await view('tone.wav');
+await waitFor(desk, "!document.getElementById('lb-audio').hidden && document.getElementById('lb-audio').src.startsWith('blob:') && document.getElementById('lb-audio').readyState >= 1",
+  'audio in the lightbox, metadata loaded');
+check(await evaluate(desk, "Math.abs(document.getElementById('lb-audio').duration - 1) < 0.05"), 'the WAV plays as 1 s of audio');
+await esc();
+check(await evaluate(desk, "document.getElementById('lb-audio').paused && !document.getElementById('lb-audio').hasAttribute('src') && document.getElementById('lb-audio').hidden"),
+  'closing stops the audio and drops its source');
 
 // removed on the console: gone from the phone at once, nothing left behind on the console
 await phone.send('Page.bringToFront');
@@ -300,7 +388,11 @@ const pages = [desk, phone];
 const errors = pages.flatMap(p => p.errors.map(e => `${p.name}: ${e}`));
 const bad = pages.flatMap(p => p.badStatus.map(e => `${p.name}: ${e}`));
 const failed = pages.flatMap(p => p.failed.map(e => `${p.name}: ${e}`));
-const outside = pages.flatMap(p => p.requests.filter(u => !(allowedOrigins.some(o => u.startsWith(o + '/')) || u.startsWith('blob:') || u.startsWith('data:') || u === 'about:blank')));
+// Chrome's own PDF viewer (a component extension inside the browser, no network) renders the
+// PDF preview; anything else that is not the beam origin, blob: or data: is an outside request.
+const PDF_VIEWER = 'chrome-extension://mhjfbmdgcfjbbpaeojofohoefgiehjai/';
+const internal = pages.flatMap(p => p.requests.filter(u => u.startsWith(PDF_VIEWER)));
+const outside = pages.flatMap(p => p.requests.filter(u => !(allowedOrigins.some(o => u.startsWith(o + '/')) || u.startsWith('blob:') || u.startsWith('data:') || u === 'about:blank' || u.startsWith(PDF_VIEWER))));
 const nreq = pages.reduce((n, p) => n + p.requests.length, 0);
 check(errors.length === 0, 'console errors or warnings:\n' + errors.join('\n'));
 check(bad.length === 0, 'HTTP errors (404 and others):\n' + bad.join('\n'));
@@ -336,8 +428,9 @@ chrome.kill();
 await sleep(300);
 try { rmSync(tmp, { recursive: true, force: true }); } catch (_) { /* Chrome may still hold its profile */ }
 console.log(`browser: ${ver}: console page + phone page (390 px, not a secure context, no crypto.subtle): ` +
-  `3 encrypted uploads (2.5 MiB, 3 chunks; UTF-8 name; PNG), AEAD download (3 MiB, 4 chunks) and one-time direct download, ` +
-  `SHA-256 equal; texts both ways; console: blob: thumbnail, lightbox (Esc, backdrop), removal reaches the phone at once; ` +
+  `phone pickers (photos & videos, any file, camera); 6 encrypted uploads through them (JPG 2.5 MiB, UTF-8 TXT, PNG from the camera input, ` +
+  `PDF, WAV, .bin), AEAD download (3 MiB, 4 chunks) and one-time direct download, SHA-256 equal; texts both ways; ` +
+  `console: blob: thumbnail, image / PDF / text / audio lightbox (Esc, backdrop), Show in folder on every file, removal reaches the phone at once; ` +
   `focus resyncs the phone; ${nreq} requests, 0 console errors or warnings, 0 HTTP errors, 0 failed, ` +
-  `0 outside the beam origin; CSP refused an injected inline script and a fetch to another site (${blockedOutside ? 'reported' : 'never reached the network'}); ` +
+  `0 outside the beam origin (${internal.length} load(s) of Chrome's built-in PDF viewer); CSP refused an injected inline script and a fetch to another site (${blockedOutside ? 'reported' : 'never reached the network'}); ` +
   `stop from the console wiped the keys (${checks} checks)`);

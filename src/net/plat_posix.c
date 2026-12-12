@@ -570,15 +570,10 @@ static void reap(void *arg)
     while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
 }
 
-/* open (macOS) or xdg-open with one argument, no shell, output discarded, reaped in the
+/* Runs argv[0] from PATH with these arguments: no shell, output discarded, reaped in the
    background. */
-static int spawn_opener(const char *arg)
+static int spawn_argv(char *const argv[])
 {
-#if defined(__APPLE__)
-    char *const argv[] = {(char *)"open", (char *)arg, NULL};
-#else
-    char *const argv[] = {(char *)"xdg-open", (char *)arg, NULL};
-#endif
     posix_spawn_file_actions_t fa;
     pid_t pid;
     int rc;
@@ -592,13 +587,40 @@ static int spawn_opener(const char *arg)
     return 0;
 }
 
-int plat_open_url(const char *url) { return spawn_opener(url); }
+#if defined(__APPLE__)
+#define OPENER "open"
+#else
+#define OPENER "xdg-open"
+#endif
+
+int plat_open_url(const char *url)
+{
+    char *const argv[] = {(char *)OPENER, (char *)url, NULL};
+    return spawn_argv(argv);
+}
 
 int plat_open_dir(const char *dir)
 {
+    char *const argv[] = {(char *)OPENER, (char *)dir, NULL};
     /* an absolute path to an existing directory: never an option, never a file */
     if (dir[0] != '/' || !plat_is_dir(dir)) return -1;
-    return spawn_opener(dir);
+    return spawn_argv(argv);
+}
+
+int plat_reveal_file(const char *path, const char *dir)
+{
+    uint64_t size;
+    /* an absolute path to an existing regular file: never an option */
+    if (path[0] != '/' || plat_file_size(path, &size)) return -1;
+#if defined(__APPLE__)
+    {
+        char *const argv[] = {(char *)"open", (char *)"-R", (char *)path, NULL}; /* Finder selects it */
+        (void)dir;
+        return spawn_argv(argv);
+    }
+#else
+    return plat_open_dir(dir); /* file managers differ in how to select a file: show its folder */
+#endif
 }
 
 static void (*stop_fn)(void);
