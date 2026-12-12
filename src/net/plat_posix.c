@@ -476,6 +476,7 @@ int plat_downloads_dir(char *out, size_t cap)
 
 /* ---------------------------------------------------------------- clipboard */
 
+#if !defined(__APPLE__) /* macOS has pbcopy and pbpaste: no search on PATH */
 static int on_path(const char *tool)
 {
     const char *p = getenv("PATH");
@@ -493,6 +494,7 @@ static int on_path(const char *tool)
     }
     return 0;
 }
+#endif
 
 /* Fixed command lines only: nothing from the network reaches a shell. */
 static const char *clip_cmd(int write)
