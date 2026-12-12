@@ -114,7 +114,9 @@ build_cli() {
             flags+=(-static -s "-Wl,--dynamicbase" "-Wl,--nxcompat" "-Wl,--high-entropy-va")
             libs+=(-lws2_32 -liphlpapi -lbcrypt -lshell32 -luser32) ;;
     esac
-    "$cc" "${flags[@]}" -o "$CLI_OUT" src/cli.c "${NET_SRC[@]}" "${CORE_SRC[@]}" "${libs[@]}"
+    # libs is empty except on Windows; macOS's /bin/bash 3.2 calls "${libs[@]}" of an empty
+    # array unbound under set -u, hence the ${...+...} form (Bash 3.2 to 5.x).
+    "$cc" "${flags[@]}" -o "$CLI_OUT" src/cli.c "${NET_SRC[@]}" "${CORE_SRC[@]}" "${libs[@]+"${libs[@]}"}"
     if [ "$OS" = macos ]; then
         strip "$CLI_OUT"
         # strip invalidates the linker's ad-hoc signature, and Apple silicon kills an arm64
