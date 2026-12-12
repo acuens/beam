@@ -17,6 +17,7 @@
 """
 import argparse
 import atexit
+import gzip
 import hashlib
 import http.client
 import json
@@ -535,7 +536,220 @@ def check_out_sync(exe, tmp):
           f"ticket revoked")
 
 
-def check_server(exe, big_mib):
+# ---- gunzip (src/net/gunzip.c) and the gzip-compressed embedded web page
+
+class BitWriter:
+    """Deflate bits: fields least significant bit first, Huffman codes most significant first."""
+
+    def __init__(self):
+        self.out, self.v, self.n = bytearray(), 0, 0
+
+    def bit(self, b):
+        self.v |= b << self.n
+        self.n += 1
+        if self.n == 8:
+            self.out.append(self.v)
+            self.v = self.n = 0
+
+    def put(self, val, n):
+        for i in range(n):
+            self.bit((val >> i) & 1)
+
+    def code(self, c, n):
+        for i in range(n - 1, -1, -1):
+            self.bit((c >> i) & 1)
+
+    def lit(self, sym):  # the fixed literal/length code of RFC 1951 3.2.6
+        if sym < 144:
+            self.code(0x30 + sym, 8)
+        elif sym < 256:
+            self.code(0x190 + sym - 144, 9)
+        elif sym < 280:
+            self.code(sym - 256, 7)
+        else:
+            self.code(0xC0 + sym - 280, 8)
+
+    def done(self):
+        if self.n:
+            self.out.append(self.v)
+        return bytes(self.out)
+
+
+def gz_member(deflate, data, flg=0, extra=b"x-beam", name=b"file.txt", comment=b"a comment"):
+    head = bytearray(b"\x1f\x8b\x08" + bytes([flg]) + b"\0\0\0\0\x02\xff")
+    if flg & 4:
+        head += struct.pack("<H", len(extra)) + extra
+    if flg & 8:
+        head += name + b"\0"
+    if flg & 16:
+        head += comment + b"\0"
+    if flg & 2:
+        head += struct.pack("<H", zlib.crc32(bytes(head)) & 0xFFFF)
+    return bytes(head) + deflate + struct.pack("<II", zlib.crc32(data), len(data) & 0xFFFFFFFF)
+
+
+def deflate_raw(data, level=9, strategy=zlib.Z_DEFAULT_STRATEGY, wbits=-15):
+    c = zlib.compressobj(level, zlib.DEFLATED, wbits, 9, strategy)
+    return c.compress(data) + c.flush()
+
+
+def write_gunzip_vectors(path):
+    """Vectors for test/gunzip_check.c: (input, output length, expect, output)."""
+    rnd = random.Random(1952)
+    vec = []
+
+    def add(gz, data, expect=1, out_len=None):
+        vec.append((gz, len(data) if out_len is None else out_len, expect, data))
+
+    web = [open(os.path.join(ROOT, "web", n), "rb").read() for n in ("index.html", "app.js", "style.css")]
+    text = "".join(rnd.choice(["beam ", "局域网 ", "ChaCha20 ", "\n", "0123456789"]) for _ in range(20000)).encode()
+    datas = [b"", b"a", bytes(range(256)), b"beam " * 3000, rnd.randbytes(100000),
+             text + rnd.randbytes(3000) + text[:5000], b"\0" * 140000] + web
+    strategies = [zlib.Z_DEFAULT_STRATEGY, zlib.Z_FILTERED, zlib.Z_HUFFMAN_ONLY, zlib.Z_RLE, zlib.Z_FIXED]
+    for data in datas:
+        for level in (0, 1, 6, 9):  # level 0: stored blocks (several when over 64 KiB)
+            add(deflate_raw(data, level, wbits=31), data)
+        for st in strategies[1:]:
+            add(deflate_raw(data, 9, st, wbits=31), data)
+        add(gzip.compress(data, 9, mtime=0), data)
+    # every combination of the optional header fields
+    data = web[0]
+    raw = deflate_raw(data)
+    for flg in range(0, 32, 2):
+        add(gz_member(raw, data, flg), data)
+    good = gz_member(raw, data, 2 | 4 | 8 | 16)
+    bad_hcrc = bytearray(good)
+    bad_hcrc[-len(raw) - 9] ^= 1  # inside the header CRC
+    add(bytes(bad_hcrc), data, 0)
+    # refusals around a valid member
+    good = gz_member(raw, data)
+    add(good, data, 0, len(data) + 1)
+    add(good, data, 0, len(data) - 1)
+    add(good, data, 0, 0)
+    for i, b in ((0, 0x1e), (1, 0x8c), (2, 7), (3, 0x20), (3, 0x80)):
+        bad = bytearray(good)
+        bad[i] = b
+        add(bytes(bad), data, 0)
+    for off in (8, 7, 4, 3):  # CRC-32 and ISIZE bytes
+        bad = bytearray(good)
+        bad[-off] ^= 0x10
+        add(bytes(bad), data, 0)
+    add(good + b"\0", data, 0)  # anything after the trailer
+    add(good[:-1], data, 0)
+    add(b"", data, 0)
+    for n in range(0, len(gz_member(deflate_raw(data[:1500]), data[:1500]))):  # every truncation
+        add(gz_member(deflate_raw(data[:1500]), data[:1500])[:n], data[:1500], 0)
+    # header bytes nobody checks (MTIME, XFL, OS) and random bit flips: no other output, ever
+    dyn = gz_member(deflate_raw(text[:20000]), text[:20000])
+    for i in (4, 5, 6, 7, 8, 9):
+        bad = bytearray(dyn)
+        bad[i] ^= 0x5A
+        add(bytes(bad), text[:20000], 1)
+    for _ in range(600):
+        bad = bytearray(dyn)
+        bit = rnd.randrange(len(bad) * 8)
+        bad[bit // 8] ^= 1 << (bit % 8)
+        add(bytes(bad), text[:20000], 2)
+    for _ in range(200):  # stored and fixed blocks too
+        for src in (gz_member(deflate_raw(data[:3000], 0), data[:3000]),
+                    gz_member(deflate_raw(data[:3000], 9, zlib.Z_FIXED), data[:3000])):
+            bad = bytearray(src)
+            bit = rnd.randrange(len(bad) * 8)
+            bad[bit // 8] ^= 1 << (bit % 8)
+            add(bytes(bad), data[:3000], 2)
+
+    # hand-made deflate streams (fixed Huffman), wrapped in a correct header and trailer
+    def fixed(*ops, final=1, btype=1):
+        w = BitWriter()
+        w.put(final, 1)
+        w.put(btype, 2)
+        for op, *args in ops:
+            getattr(w, op)(*args)
+        return w.done()
+
+    add(gz_member(fixed(("lit", 97), ("lit", 257), ("code", 0, 5), ("lit", 256)), b"aaaa"), b"aaaa")  # valid copy
+    add(gz_member(fixed(("lit", 257), ("code", 0, 5), ("lit", 256)), b"aaa"), b"aaa", 0)  # before the start
+    add(gz_member(fixed(("lit", 97), ("lit", 286), ("lit", 256)), b"a"), b"a", 0)  # length symbol 286
+    add(gz_member(fixed(("lit", 97), ("lit", 257), ("code", 30, 5), ("lit", 256)), b"aaaa"), b"aaaa", 0)  # distance 30
+    add(gz_member(fixed(("lit", 97), ("lit", 98)), b"ab"), b"ab", 0)  # no end-of-block code
+    add(gz_member(fixed(("lit", 97), ("lit", 256), final=0), b"a"), b"a", 0)  # no final block
+    add(gz_member(fixed(btype=3), b""), b"", 0)  # reserved block type
+    add(gz_member(fixed(("put", 30, 5), ("put", 0, 5), ("put", 0, 4), btype=2), b""), b"", 0)  # 287 length codes
+    add(gz_member(fixed(("put", 0, 5), ("put", 30, 5), ("put", 0, 4), btype=2), b""), b"", 0)  # 31 distance codes
+    add(gz_member(fixed(("lit", 97), ("lit", 256)), b"a"), b"a")  # one literal: valid
+    w = BitWriter()
+    w.put(1, 1)
+    w.put(0, 2)
+    stored = w.done()  # a final stored block: then LEN, NLEN, the bytes
+    add(gz_member(stored + struct.pack("<HH", 3, 0xFFFF ^ 4) + b"abc", b"abc"), b"abc", 0)  # NLEN not ~LEN
+    add(gz_member(stored + struct.pack("<HH", 3, 0xFFFF ^ 3) + b"abc", b"abc"), b"abc")
+    add(gz_member(stored + struct.pack("<HH", 4, 0xFFFF ^ 4) + b"abc", b"abc"), b"abc", 0)  # LEN past the input
+    with open(path, "wb") as f:
+        for gz, out_len, expect, data in vec:
+            f.write(struct.pack("<I", len(gz)) + gz + struct.pack("<IB", out_len, expect))
+            if expect:
+                f.write(data[:out_len].ljust(out_len, b"\0"))
+    return len(vec)
+
+
+def check_gunzip(exe):
+    tmp = tempfile.mkdtemp(prefix="beam-gunzip-")
+    path = os.path.join(tmp, "vectors.bin")
+    n = write_gunzip_vectors(path)
+    p = run([exe, path])
+    out = p.stdout.decode().strip()
+    check(out.startswith(f"gunzip: {n} cases") and "FAIL" not in out, "gunzip vectors: " + out)
+    shutil.rmtree(tmp, ignore_errors=True)
+    print(f"e2e: {out} (zlib levels 0, 1, 6, 9 and every strategy, all header fields, truncations, bit flips, "
+          "hand-made invalid streams; exact-size buffers)")
+
+
+def http_get(port, path, accept=None):
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+    c.putrequest("GET", path, skip_accept_encoding=True)  # no Accept-Encoding unless given
+    if accept is not None:
+        c.putheader("Accept-Encoding", accept)
+    c.endheaders()
+    r = c.getresponse()
+    body = r.read()
+    c.close()
+    return r.status, {k.lower(): v for k, v in r.getheaders()}, body
+
+
+def check_assets(port, wasm):
+    """The embedded page: gzip bytes to clients that accept gzip, inflated by the server's
+    own gunzip for the others; the same bytes as the files either way."""
+    files = {"/": os.path.join(ROOT, "web", "index.html"), "/style.css": os.path.join(ROOT, "web", "style.css"),
+             "/app.js": os.path.join(ROOT, "web", "app.js"), "/icon.svg": os.path.join(ROOT, "web", "icon.svg"),
+             "/beam_crypto.wasm": wasm}
+    sha = lambda b: hashlib.sha256(b).hexdigest()  # noqa: E731
+    sent = raw = 0
+    for path, src in files.items():
+        want = open(src, "rb").read()
+        st, h, body = http_get(port, path, "gzip")
+        check(st == 200 and h.get("content-encoding") == "gzip" and h.get("vary") == "Accept-Encoding" and
+              int(h["content-length"]) == len(body) < len(want), f"{path} with Accept-Encoding: gzip: gzip, Vary")
+        check(sha(gzip.decompress(body)) == sha(want), f"{path}: gzip.decompress() equals {os.path.basename(src)}")
+        sent += len(body)
+        raw += len(want)
+        for accept in (None, "gzip;q=0"):
+            st, h2, body = http_get(port, path, accept)
+            check(st == 200 and "content-encoding" not in h2 and h2.get("vary") == "Accept-Encoding" and
+                  h2["content-type"] == h["content-type"] and sha(body) == sha(want),
+                  f"{path} with Accept-Encoding {accept!r}: the file itself, inflated by the server")
+        if path == "/":
+            check("default-src 'none'" in h.get("content-security-policy", "") and
+                  h.get("content-security-policy") == h2.get("content-security-policy"), "/: the CSP either way")
+    for accept, gz in (("gzip, deflate, br, zstd", 1), ("GZIP;Q=0.5", 1), ("br;q=1.0, gzip;q=0.8", 1),
+                       ("gzip ; q=1", 1), ("deflate, gzip;q=0.0", 0), ("gzip;q=0.000", 0), ("identity", 0),
+                       ("br", 0), ("x-gzip", 0), ("gzipped", 0), ("", 0)):
+        st, h, _ = http_get(port, "/icon.svg", accept)
+        check(st == 200 and (h.get("content-encoding") == "gzip") == bool(gz), f"Accept-Encoding: {accept!r} -> gzip {gz}")
+    print(f"e2e: embedded page: 5 files gzip -9 ({raw} -> {sent} bytes on the wire with Accept-Encoding: gzip), "
+          "without it or with q=0 inflated by the C gunzip; SHA-256 equal to the files either way; Vary on both")
+
+
+def check_server(exe, big_mib, wasm_path=None):
     tmp = tempfile.mkdtemp(prefix="beam-e2e-")
     inbox = os.path.join(tmp, "inbox")
     os.mkdir(inbox)
@@ -728,6 +942,7 @@ def check_server(exe, big_mib):
     check(s["msgs"] and s["msgs"][-1]["text"] == "wake" and time.time() - t0 < 5, "long poll wakes on a new message")
 
     check_previews(b, phone, host, inbox)
+    check_assets(b.port, wasm_path or os.path.join(ROOT, "build", "beam_crypto.wasm"))
 
     # ---- QR code served to the console (SVG)
     st, h, svg = host.req("GET", "/api/host/qr.svg?ip=127.0.0.1")
@@ -830,11 +1045,12 @@ def main():
     ap.add_argument("--cli")
     ap.add_argument("--kat")
     ap.add_argument("--wasm")
+    ap.add_argument("--gunzip", help="test/gunzip_check.c, built")
     ap.add_argument("--js")
     ap.add_argument("--require-js", action="store_true")
     ap.add_argument("--big-mib", type=int, default=0, help="also download a file of this many MiB (memory check)")
     a = ap.parse_args()
-    for k in ("cli", "kat", "wasm"):
+    for k in ("cli", "kat", "wasm", "gunzip"):
         if getattr(a, k):
             setattr(a, k, os.path.abspath(getattr(a, k)))
     check_reference()
@@ -843,8 +1059,10 @@ def main():
         check_qr(a.kat)
     if a.wasm:
         check_wasm(a.wasm, find_js(a.js), a.require_js)
+    if a.gunzip:
+        check_gunzip(a.gunzip)
     if a.cli:
-        check_server(a.cli, a.big_mib)
+        check_server(a.cli, a.big_mib, a.wasm)
     print(f"e2e: PASS ({checks} checks)")
 
 

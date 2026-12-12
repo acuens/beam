@@ -136,7 +136,7 @@ Memory stays bounded: each side holds one chunk (about 1 MiB) at a time.
 
 | Method and path | Auth | Request body | Answer |
 | --- | --- | --- | --- |
-| `GET /`, `/app.js`, `/style.css`, `/icon.svg`, `/beam_crypto.wasm` | none | | the embedded page (CSP header on `/`) |
+| `GET /`, `/app.js`, `/style.css`, `/icon.svg`, `/beam_crypto.wasm` | none | | the embedded page (CSP header on `/`), stored gzip -9 compressed: with an `Accept-Encoding` that accepts `gzip` (a `gzip` member whose `q` is not 0) sent as is with `Content-Encoding: gzip`, otherwise inflated by the server; `Vary: Accept-Encoding` either way |
 | `GET /api/hello` | none | | clock and mode, see section 2 |
 | `GET /api/state?v=<ver>&m=<msg>` | yes | | envelope kind 3 (long poll) |
 | `POST /api/msg` | yes | envelope kind 1 (at most 1 MiB of text) | `{"id":N}` |

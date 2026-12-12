@@ -36,6 +36,8 @@ void beam_server_phone_url(uint32_t ip, char *out, size_t cap);
 /* "" if the console is not reachable (no 127.0.0.1 listener). */
 void beam_server_console_url(char *out, size_t cap);
 const char *beam_server_inbox(void);
+/* Inflates every embedded gzip asset (CRC-32 and length checked): the number that fail. */
+int beam_server_assets_check(void);
 uint16_t beam_server_port(void);
 /* Outgoing files queued so far: name and size by index; 0 when past the end. */
 int beam_server_out_file(int i, const char **name, uint64_t *size);

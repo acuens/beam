@@ -8,10 +8,12 @@ the computer, scan the QR code with the phone's camera, and both sides can send
 files, photos, videos, texts and links to each other. Android, iPhone and iPad work
 the same, in the browser they already have.
 
-- **One file, no dependencies.** `beam` is a single C99 program (about 170 KB on
-  Windows, limit 200 KB) that links only the system libraries. Its cryptography, QR
-  code encoder, HTTP/1.1 server, network interface detection and web page are all
-  in this repository; there is no third-party code in it.
+- **One file, no dependencies.** `beam` is a single C99 program (about 150 KB on
+  Windows and Linux, limit 200 KB) that links only the system libraries. Its
+  cryptography, QR code encoder, HTTP/1.1 server, network interface detection, gzip
+  decoder and web page are all in this repository; there is no third-party code in
+  it. The page is stored gzip compressed and sent that way to browsers (all of them
+  accept gzip); other clients get it inflated.
 - **End-to-end encrypted, without certificates.** Files, file names and texts are
   sealed with ChaCha20-Poly1305 (RFC 8439) by `beam_crypto.wasm`, a 10 KB
   WebAssembly module built from the same C sources, with **0 imports**. The key is
@@ -159,7 +161,7 @@ a C99 compiler for the program (MinGW-w64 gcc on Windows); Python 3.8+; Bun or
 Node.js to run the WASM module in tests; optionally Chrome for the browser test.
 
 ```sh
-./build.sh wasm      # build/beam_crypto.wasm, then build/web_assets.inc (web/ packed by tools/pack_web.py)
+./build.sh wasm      # build/beam_crypto.wasm, then build/web_assets.inc (web/ packed gzip -9 by tools/pack_web.py)
 ./build.sh cli       # build/beam (build/beam.exe on Windows), the page and the WASM module inside
 ./build.sh test      # C unit tests, then test/e2e_test.py
 ./build.sh audit     # hard gates: WASM, program, web page, privacy
@@ -192,7 +194,13 @@ Generated files stay in `build/`; nothing generated is committed.
     file, a UTF-8 name and a 3.5 MiB file (4 chunks) upload, and a 4.5 MiB file
     (5 chunks) downloads, with equal SHA-256; texts go both ways; the QR codes in the
     terminal and in the console's SVG decode to the phone URL; Ctrl+C and "Stop" wipe
-    the keys and delete unfinished files.
+    the keys and delete unfinished files;
+  - the embedded page: with `Accept-Encoding: gzip` the gzip bytes, without it (or with
+    `q=0`) the same files inflated by the server, equal to `web/` byte for byte;
+  - `src/net/gunzip.c` (through `test/gunzip_check.c`) against about 1,900 vectors:
+    zlib output at several levels and with every strategy, every optional header
+    field, every truncation, random bit flips and hand-made invalid streams, with
+    buffers of exactly the right size.
 - `./build.sh browser`: headless Chrome loads the console and, under a LAN-like
   host name (not a secure context, no `crypto.subtle`), the phone page at 390 px;
   real encrypted uploads, downloads and texts; 0 console errors, 0 failed or
@@ -212,11 +220,13 @@ in any file, git object or commit, or a commit by another identity.
 
 ```
 src/core/    beam.h, beam_crypto.c (primitives, keys, chunks, envelopes), beam_qr.c, beam_name.c, beam_selftest.c
-src/net/     plat.h, plat_posix.c, plat_win.c (sockets, interfaces, files, clipboard), server.c, server.h
+src/net/     plat.h, plat_posix.c, plat_win.c (sockets, interfaces, files, clipboard), server.c, server.h,
+             gunzip.c, gunzip.h (inflates the embedded page for clients without gzip)
 src/cli.c    the program; src/wasm_api.c: the WASM module's exports
 web/         index.html, style.css, app.js, icon.svg (embedded into the program)
 tools/       pack_web.py
-test/        test_core.c, e2e_test.py, beam_ref.py, qr_decode.py, wasm_check.mjs, browser_check.mjs, audit.py
+test/        test_core.c, gunzip_check.c, e2e_test.py, beam_ref.py, qr_decode.py, wasm_check.mjs, browser_check.mjs,
+             audit.py
 docs/        PROTOCOL.md
 ```
 

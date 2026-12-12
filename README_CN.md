@@ -6,9 +6,10 @@
 账号，手机上也不用装 App：在电脑上运行 `beam`，用手机相机扫一下二维码，两边就能互相发
 文件、照片、视频、文字和链接。Android、iPhone、iPad 都一样，用的就是手机自带的浏览器。
 
-- **一个文件，零依赖。** `beam` 是单个 C99 程序（Windows 上约 170 KB，上限 200 KB），只链接
-  系统库。加密原语、二维码编码器、HTTP/1.1 服务器、网卡探测和网页，全部在本仓库里从零写成，
-  不含任何第三方代码。
+- **一个文件，零依赖。** `beam` 是单个 C99 程序（Windows 与 Linux 上约 150 KB，上限 200 KB），
+  只链接系统库。加密原语、二维码编码器、HTTP/1.1 服务器、网卡探测、gzip 解码器和网页，全部在
+  本仓库里从零写成，不含任何第三方代码。网页以 gzip 压缩的形式内嵌，浏览器（都支持 gzip）
+  直接收到压缩数据；不支持 gzip 的客户端收到的是程序当场解压的原文。
 - **端到端加密，不用证书。** 文件内容、文件名和文字都由 `beam_crypto.wasm` 用
   ChaCha20-Poly1305（RFC 8439）加密。这个约 10 KB 的 WebAssembly 模块由同一份 C 源码编译，
   **0 个导入**。密钥只在二维码里，从不经过网络（原理见下文）。
@@ -136,7 +137,7 @@ chmod +x beam-v1.0.0-linux-x86_64 && ./beam-v1.0.0-linux-x86_64 --selftest
 浏览器测试另需 Chrome（可选）。
 
 ```sh
-./build.sh wasm      # build/beam_crypto.wasm，再生成 build/web_assets.inc（tools/pack_web.py 打包 web/）
+./build.sh wasm      # build/beam_crypto.wasm，再生成 build/web_assets.inc（tools/pack_web.py 用 gzip -9 打包 web/）
 ./build.sh cli       # build/beam（Windows 上是 build/beam.exe），网页和 WASM 模块都在里面
 ./build.sh test      # C 单元测试，然后 test/e2e_test.py
 ./build.sh audit     # 硬性闸门：WASM、程序、网页、隐私
@@ -162,7 +163,11 @@ chmod +x beam-v1.0.0-linux-x86_64 && ./beam-v1.0.0-linux-x86_64 --selftest
     从其他地址调用控制台接口的请求都被拒绝；伪造的标签和中断的连接不留下任何文件和 `.part`；
     带 `../` 的文件名落在收件目录里；同名文件自动编号；空文件、UTF-8 文件名和 3.5 MiB 文件
     （4 块）上传、4.5 MiB 文件（5 块）下载，SHA-256 一致；文字双向往返；终端里和控制台 SVG
-    里的二维码都能解出手机地址；Ctrl+C 和「停止」都会抹除密钥、删除未完成的文件。
+    里的二维码都能解出手机地址；Ctrl+C 和「停止」都会抹除密钥、删除未完成的文件；
+  - 内嵌网页：带 `Accept-Encoding: gzip` 时收到 gzip 数据，不带（或 `q=0`）时收到服务端解压的原文，
+    两种情况都与 `web/` 里的文件逐字节相同；
+  - `src/net/gunzip.c`（经 `test/gunzip_check.c`）跑约 1,900 条向量：zlib 多个压缩级别与全部策略、
+    所有可选头字段、每一种截断、随机位翻转和手工构造的非法流，缓冲区都按精确长度分配。
 - `./build.sh browser`：无头 Chrome 打开控制台，并用一个类似局域网的主机名（不是安全上下文，
   没有 `crypto.subtle`）以 390 px 宽打开手机页；真实地加密上传、下载和收发文字；0 条控制台
   报错，0 个失败或外部请求；CSP 拦下了注入的内联脚本。
@@ -178,11 +183,13 @@ chmod +x beam-v1.0.0-linux-x86_64 && ./beam-v1.0.0-linux-x86_64 --selftest
 
 ```
 src/core/    beam.h、beam_crypto.c（原语、密钥、分块、信封）、beam_qr.c、beam_name.c、beam_selftest.c
-src/net/     plat.h、plat_posix.c、plat_win.c（套接字、网卡、文件、剪贴板）、server.c、server.h
+src/net/     plat.h、plat_posix.c、plat_win.c（套接字、网卡、文件、剪贴板）、server.c、server.h、
+             gunzip.c、gunzip.h（给不支持 gzip 的客户端解压内嵌网页）
 src/cli.c    主程序；src/wasm_api.c：WASM 模块的导出
 web/         index.html、style.css、app.js、icon.svg（内嵌进程序）
 tools/       pack_web.py
-test/        test_core.c、e2e_test.py、beam_ref.py、qr_decode.py、wasm_check.mjs、browser_check.mjs、audit.py
+test/        test_core.c、gunzip_check.c、e2e_test.py、beam_ref.py、qr_decode.py、wasm_check.mjs、
+             browser_check.mjs、audit.py
 docs/        PROTOCOL.md
 ```
 

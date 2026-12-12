@@ -534,20 +534,142 @@ int plat_open_url(const char *url)
     return r > 32 ? 0 : -1;
 }
 
+/* ---- the Explorer window in front of the browser
+   The click comes from the browser, the foreground window. beam is a background process,
+   so Windows' foreground lock keeps the Explorer window it opens behind the browser (or
+   only flashing on the taskbar). A short-lived thread finds that window and raises it. */
+
+#define CABINETS_MAX 64
+
+typedef struct {
+    HWND h[CABINETS_MAX];
+    int n;
+} cabinets;
+
+static BOOL CALLBACK add_cabinet(HWND h, LPARAM lp)
+{
+    cabinets *l = (cabinets *)lp;
+    wchar_t cls[16];
+    if (l->n < CABINETS_MAX && IsWindowVisible(h) && GetClassNameW(h, cls, 16) == 13 && !wcscmp(cls, L"CabinetWClass"))
+        l->h[l->n++] = h;
+    return TRUE;
+}
+
+/* The visible Explorer windows, front to back (EnumWindows goes in Z order). */
+static void list_cabinets(cabinets *l)
+{
+    l->n = 0;
+    EnumWindows(add_cabinet, (LPARAM)l);
+}
+
+static void raise_window(HWND h)
+{
+    DWORD cur_tid = GetCurrentThreadId(), fore_tid;
+    BOOL attached = FALSE;
+    if (IsIconic(h)) ShowWindow(h, SW_RESTORE);
+    fore_tid = GetWindowThreadProcessId(GetForegroundWindow(), NULL);
+    /* share the foreground thread's input state: SetForegroundWindow is then allowed */
+    if (fore_tid && fore_tid != cur_tid) attached = AttachThreadInput(cur_tid, fore_tid, TRUE);
+    AllowSetForegroundWindow(ASFW_ANY);
+    BringWindowToTop(h);
+    SetForegroundWindow(h);
+    /* topmost for an instant, then back among the others: above the browser even if the
+       focus stays locked */
+    SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+    SetWindowPos(h, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+    SetForegroundWindow(h);
+    if (attached) AttachThreadInput(cur_tid, fore_tid, FALSE);
+}
+
+typedef struct {
+    cabinets before;          /* the Explorer windows there before Explorer was started */
+    wchar_t folder[MAX_PATH]; /* the folder's name: the title of a window that shows it */
+} raise_job;
+
+/* An Explorer window titled with the folder's name ("inbox", "inbox - File Explorer"). */
+static HWND titled(const cabinets *l, const wchar_t *folder)
+{
+    size_t n = wcslen(folder);
+    wchar_t t[MAX_PATH];
+    int i;
+    for (i = 0; n && i < l->n; i++)
+        if (GetWindowTextW(l->h[i], t, MAX_PATH) > 0 && !wcsncmp(t, folder, n) && (!t[n] || t[n] == L' '))
+            return l->h[i];
+    return NULL;
+}
+
+/* Thread, every 40 ms: a new Explorer window is raised as soon as it appears (a cold start
+   was measured at 2.5-2.7 s, so up to 4 s); after 1.2 s without one, a window already
+   showing the folder (Explorer reused it or opened a tab); at the end, the frontmost one. */
+static void raise_new_cabinet(void *arg)
+{
+    raise_job *job = (raise_job *)arg;
+    cabinets now;
+    HWND target = NULL;
+    int t, i, j;
+    for (t = 0; t < 100 && !target; t++) {
+        Sleep(40);
+        list_cabinets(&now);
+        for (i = 0; i < now.n && !target; i++) {
+            for (j = 0; j < job->before.n && job->before.h[j] != now.h[i]; j++) {}
+            if (j == job->before.n) target = now.h[i];
+        }
+        if (!target && t >= 29) target = titled(&now, job->folder);
+    }
+    if (!target) {
+        list_cabinets(&now);
+        if (now.n) target = now.h[0];
+    }
+    if (target) raise_window(target);
+    free(job);
+}
+
+/* Call before starting Explorer on dir: the windows already there. NULL if out of memory. */
+static raise_job *raise_job_before(const char *dir)
+{
+    raise_job *job = (raise_job *)malloc(sizeof *job);
+    wchar_t *w = wide(dir), *b, *e;
+    if (!job) {
+        free(w);
+        return NULL;
+    }
+    job->folder[0] = 0;
+    if (w) { /* the last path component, without trailing separators */
+        e = w + wcslen(w);
+        while (e > w && (e[-1] == L'\\' || e[-1] == L'/')) *--e = 0;
+        b = e;
+        while (b > w && b[-1] != L'\\' && b[-1] != L'/' && b[-1] != L':') b--;
+        if ((size_t)(e - b) < MAX_PATH) wcscpy(job->folder, b);
+        free(w);
+    }
+    list_cabinets(&job->before);
+    return job;
+}
+
+/* Call after: raises the window in the background (the HTTP reply does not wait). */
+static void raise_later(raise_job *job, int started)
+{
+    if (!job) return;
+    if (!started || plat_thread(raise_new_cabinet, job)) free(job);
+}
+
 int plat_open_dir(const char *dir)
 {
     wchar_t *w = wide(dir);
     INT_PTR r;
     DWORD a;
+    raise_job *job;
     if (!w) return -1;
     a = GetFileAttributesW(w);
     if (a == INVALID_FILE_ATTRIBUTES || !(a & FILE_ATTRIBUTE_DIRECTORY)) {
         free(w);
         return -1;
     }
+    job = raise_job_before(dir);
     /* "explore" opens a folder window; it cannot launch a program */
     r = (INT_PTR)ShellExecuteW(NULL, L"explore", w, NULL, NULL, SW_SHOWNORMAL);
     free(w);
+    raise_later(job, r > 32);
     return r > 32 ? 0 : -1;
 }
 
@@ -559,7 +681,6 @@ int plat_reveal_file(const char *path, const char *dir)
     DWORD a;
     UINT n;
     int ok = 0;
-    (void)dir;
     if (!w) return -1;
     a = GetFileAttributesW(w);
     n = GetWindowsDirectoryW(exe, MAX_PATH);
@@ -577,6 +698,7 @@ int plat_reveal_file(const char *path, const char *dir)
         wcscat(cmd, L"\" /select,\"");
         wcscat(cmd, w);
         wcscat(cmd, L"\"");
+        raise_job *job = raise_job_before(dir);
         memset(&si, 0, sizeof si);
         si.cb = sizeof si;
         ok = CreateProcessW(exe, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
@@ -584,6 +706,7 @@ int plat_reveal_file(const char *path, const char *dir)
             CloseHandle(pi.hThread);
             CloseHandle(pi.hProcess);
         }
+        raise_later(job, ok);
         free(cmd);
     }
     free(w);

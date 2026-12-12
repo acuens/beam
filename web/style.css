@@ -235,13 +235,26 @@ textarea::placeholder { color: var(--fg-muted); }
 .item-meta.bad { color: var(--bad); }
 .item .btn { position: relative; flex: none; }
 .bar { position: absolute; left: 0; top: 0; bottom: 0; width: 0; background: var(--bar); transition: width 0.2s linear; }
-/* received files on the console: an image thumbnail, then name and status */
+/* received files on the console: a 56×56 tile (thumbnail or icon), then name and status */
 .item-main { position: relative; flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 4px; }
 .item.has-thumb { flex-direction: row; align-items: center; gap: 12px; }
 .thumb {
   position: relative; flex: none; display: block; width: 56px; height: 56px; object-fit: cover;
   border-radius: 6px; border: 1px solid var(--line); background: var(--tag-bg); cursor: zoom-in;
 }
+/* the same tile with a line icon of the file's kind (SVG elements, colours of the theme) */
+.thumb.icon {
+  padding: 7px; overflow: hidden; cursor: pointer;
+  fill: none; stroke: var(--fg-sub); stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round;
+}
+.thumb.icon.still { cursor: default; }
+.icon .f { fill: var(--fg-sub); stroke: none; }
+.icon .a { fill: var(--accent); stroke: none; }
+.icon text {
+  fill: var(--bg); stroke: none; letter-spacing: 0.2px;
+  font: 700 6.2px/1 system-ui, -apple-system, 'Segoe UI', sans-serif;
+}
+.icon text.small { font-size: 5.2px; letter-spacing: 0; }
 
 /* ---- image lightbox (console) ---- */
 .lightbox {

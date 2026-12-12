@@ -32,7 +32,7 @@ GLIBC_MAX=2.34     # newest glibc symbol version the Linux program may need
 WASM_MEM=5242880   # 80 pages, fixed: initial = maximum
 WASM_EXPORTS="beam_wasm_io beam_wasm_io_cap beam_wasm_key beam_wasm_init beam_wasm_auth beam_wasm_seal_chunk beam_wasm_open_chunk beam_wasm_seal_msg beam_wasm_open_msg beam_wasm_wipe beam_wasm_selftest"
 CORE_SRC=(src/core/beam_crypto.c src/core/beam_name.c src/core/beam_qr.c src/core/beam_selftest.c)
-NET_SRC=(src/net/server.c src/net/plat_posix.c src/net/plat_win.c)
+NET_SRC=(src/net/server.c src/net/gunzip.c src/net/plat_posix.c src/net/plat_win.c)
 
 die() { echo "build.sh: $*" >&2; exit 1; }
 
@@ -133,8 +133,10 @@ run_tests() {
     py=$(find_python) || die "test: needs Python 3.8+ (set PYTHON)"
     "$cc" -std=c99 -O2 -Wall -Wextra -Werror -o "build/test_core$EXE" test/test_core.c "${CORE_SRC[@]}"
     "./build/test_core$EXE"
+    "$cc" -std=c99 -O2 -Wall -Wextra -Werror -o "build/gunzip_check$EXE" test/gunzip_check.c src/net/gunzip.c
     build_cli # never test a stale binary
-    args=(--kat "build/test_core$EXE" --cli "$CLI_OUT" --wasm build/beam_crypto.wasm --big-mib "${BIG_MIB:-0}")
+    args=(--kat "build/test_core$EXE" --gunzip "build/gunzip_check$EXE" --cli "$CLI_OUT" --wasm build/beam_crypto.wasm
+        --big-mib "${BIG_MIB:-0}")
     if js=$(find_js); then args+=(--js "$js"); fi
     if [ "${REQUIRE_JS:-0}" = 1 ]; then args+=(--require-js); fi
     "$py" -I test/e2e_test.py "${args[@]}"

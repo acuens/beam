@@ -669,7 +669,7 @@ async function fetchIn(f, k) {
 function previewEntry(id) {
   let p = inPreviews.get(id);
   if (!p) {
-    p = { url: '', promise: null, failed: false, img: null };
+    p = { url: '', promise: null, failed: false, broken: false, img: null, fail: null };
     inPreviews.set(id, p);
   }
   return p;
@@ -689,7 +689,7 @@ function preview(f) {
       return p.url;
     })().catch(e => {
       p.failed = true;
-      if (p.img) p.img.hidden = true;
+      if (p.fail) p.fail();
       throw e;
     }).finally(() => { p.promise = null; });
   }
@@ -793,6 +793,84 @@ async function revealIn(f) {
   flash(r && (r.status === 404 || r.status === 410) ? t('previewGone') : t('revealFail'));
 }
 
+// ---- the 56×56 tile left of every received file: the image itself, or a line icon of
+// its kind built from SVG elements (never parsed from markup)
+const SVG_NS = 'http://www.w3.org/2000/svg';
+const ICON_KINDS = [
+  ['image', /\.(png|jpe?g|webp|gif|bmp|avif|ico)$/i],
+  ['video', /\.(mp4|m4v|webm|mov|ogv|mkv|avi)$/i],
+  ['audio', /\.(mp3|m4a|wav|ogg|flac|aac)$/i],
+  ['pdf', /\.pdf$/i],
+  ['text', /\.(txt|md|log|json|csv|ya?ml|toml|ini|conf|c|h|py|js|ts|css|sh)$/i],
+  ['archive', /\.(zip|tar|gz|tgz|7z|rar|bz2|xz)$/i]
+];
+const DOC = 'M9 4h10l6 6v18H9zM19 4v6h6'; // a page with a folded corner, on a 32×32 grid
+// [element, attributes] per kind; class "f" fills with the line colour, "a" with the accent
+const ICON_SHAPES = {
+  image: [['rect', { x: 4, y: 7, width: 24, height: 18, rx: 2.5 }], ['path', { d: 'M4.5 22l7-7 5.5 5.5 3.5-3.5 7 7' }],
+    ['circle', { cx: 21.5, cy: 12.5, r: 2 }]],
+  video: [['rect', { x: 4, y: 7, width: 24, height: 18, rx: 3 }], ['path', { d: 'M9 7v18M23 7v18' }],
+    ['path', { class: 'f', d: 'M14 12.5v7l5.5-3.5z' }]],
+  audio: [['path', { d: 'M12 22.5V9.5l12-2.5v13' }], ['circle', { class: 'f', cx: 9.5, cy: 22.5, r: 2.75 }],
+    ['circle', { class: 'f', cx: 21.5, cy: 20, r: 2.75 }]],
+  pdf: [['path', { d: DOC }], ['rect', { class: 'a', x: 5, y: 16, width: 17, height: 8.5, rx: 1.5 }]],
+  text: [['path', { d: DOC + 'M12.5 15h9M12.5 19h9M12.5 23h6' }]],
+  archive: [['path', { d: 'M5 10.5l11-5 11 5v11l-11 5-11-5zM5 10.5l11 5 11-5M16 15.5v11M10.5 8l11 5' }]],
+  other: [['path', { d: DOC }]]
+};
+
+function svgEl(tag, attrs, parent) {
+  const e = document.createElementNS(SVG_NS, tag);
+  for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, String(v));
+  if (parent) parent.append(e);
+  return e;
+}
+
+function fileIcon(f, open) {
+  const kind = (ICON_KINDS.find(([, re]) => re.test(f.name)) || ['other'])[0];
+  const s = svgEl('svg', { class: 'thumb icon', viewBox: '0 0 32 32', width: 56, height: 56, 'aria-hidden': 'true' });
+  s.dataset.kind = kind;
+  for (const [tag, attrs] of ICON_SHAPES[kind]) svgEl(tag, attrs, s);
+  // PDF on an accent tag; any other format its upper-case extension, at most 4 characters
+  const dot = f.name.lastIndexOf('.');
+  const ext = dot > 0 ? f.name.slice(dot + 1) : '';
+  const label = kind === 'pdf' ? 'PDF' : kind === 'other' && /^[a-z0-9]{1,4}$/i.test(ext) ? ext.toUpperCase() : '';
+  if (label) {
+    if (kind === 'other') svgEl('rect', { class: 'f', x: 5, y: 16, width: label.length > 3 ? 20 : 17, height: 8.5, rx: 1.5 }, s);
+    svgEl('text', { x: label.length > 3 ? 15 : 13.5, y: 22.3, 'text-anchor': 'middle', class: label.length > 3 ? 'small' : '' }, s)
+      .textContent = label;
+  }
+  if (open) s.addEventListener('click', open);
+  else s.classList.add('still');
+  return s;
+}
+
+function tile(f, k) {
+  const open = k ? () => openLightbox(f) : null;
+  if (k && k.kind === 'image' && f.size <= THUMB_AUTO) {
+    const p = previewEntry(f.id);
+    if (!p.failed && !p.broken) {
+      const img = el('img', 'thumb');
+      img.alt = '';
+      img.width = 56;
+      img.height = 56;
+      img.addEventListener('click', open);
+      // not a decodable image after all, or not fetched: the image icon takes its place
+      const fail = () => {
+        p.broken = p.broken || !p.failed;
+        if (img.isConnected) img.replaceWith(fileIcon(f, open));
+      };
+      img.addEventListener('error', fail);
+      p.img = img;
+      p.fail = fail;
+      if (p.url) img.src = p.url;
+      else if (!p.promise) preview(f).catch(() => {});
+      return img;
+    }
+  }
+  return fileIcon(f, open); // other kinds, and images too large to load by themselves
+}
+
 function renderIn() {
   if (!isHost) return;
   const sig = JSON.stringify(inFiles) + ui.lang;
@@ -823,21 +901,8 @@ function renderIn() {
     }
     li.append(bar);
     const k = kindOf(f);
-    if (k && k.kind === 'image' && f.size <= THUMB_AUTO) {
-      const p = previewEntry(f.id);
-      const img = el('img', 'thumb');
-      img.alt = '';
-      img.width = 56;
-      img.height = 56;
-      img.addEventListener('click', () => openLightbox(f));
-      img.addEventListener('error', () => { img.hidden = true; }); // not a decodable image after all
-      p.img = img;
-      if (p.url) img.src = p.url;
-      else if (p.failed) img.hidden = true;
-      else if (!p.promise) preview(f).catch(() => {});
-      li.classList.add('has-thumb');
-      li.append(img);
-    }
+    li.classList.add('has-thumb');
+    li.append(tile(f, k));
     if (k) top.append(button(t('view'), 'btn small', () => openLightbox(f)));
     if (f.st === 'ok') top.append(button(t('reveal'), 'btn small', () => revealIn(f)));
     main.append(top, meta);

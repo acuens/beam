@@ -156,7 +156,7 @@ const allowedOrigins = [`http://127.0.0.1:${port}`, `http://beam.test:${port}`];
 async function newPage(name) {
   const { targetId } = await send('Target.createTarget', { url: 'about:blank' });
   const { sessionId } = await send('Target.attachToTarget', { targetId, flatten: true });
-  const p = { name, sessionId, errors: [], requests: [], badStatus: [], failed: [], violations: [] };
+  const p = { name, sessionId, errors: [], requests: [], badStatus: [], failed: [], violations: [], encodings: new Map() };
   p.send = (m, params) => send(m, params, sessionId);
   listeners.push(m => {
     if (m.sessionId !== sessionId) return;
@@ -167,6 +167,10 @@ async function newPage(name) {
     if (m.method === 'Log.entryAdded' && ['error', 'warning'].includes(q.entry.level)) p.errors.push(`log ${q.entry.level}: ${q.entry.text} ${q.entry.url || ''}`);
     if (m.method === 'Network.requestWillBeSent') p.requests.push(q.request.url);
     if (m.method === 'Network.responseReceived' && q.response.status >= 400) p.badStatus.push(`${q.response.status} ${q.response.url}`);
+    if (m.method === 'Network.responseReceived' && q.response.url.startsWith('http')) { // Content-Encoding per beam path
+      const h = Object.fromEntries(Object.entries(q.response.headers).map(([k, v]) => [k.toLowerCase(), v]));
+      p.encodings.set(new URL(q.response.url).pathname, h['content-encoding'] || '');
+    }
     if (m.method === 'Network.loadingFailed' && !q.canceled) p.failed.push(`${q.errorText} ${q.type}`);
   });
   for (const d of ['Runtime.enable', 'Log.enable', 'Network.enable', 'Page.enable']) await p.send(d);
@@ -222,7 +226,6 @@ check((await evaluate(desk, "document.getElementById('phone-url').textContent"))
 check(await evaluate(desk, "getComputedStyle(document.documentElement).fontSynthesis") === 'none', 'font-synthesis: none');
 check(await evaluate(desk, "getComputedStyle(document.body).backgroundColor === 'rgb(241, 237, 229)' && getComputedStyle(document.querySelector('.sheet')).backgroundColor === 'rgb(250, 248, 244)' && getComputedStyle(document.querySelector('.title')).color === 'rgb(24, 23, 21)'"),
   'light theme: page #f1ede5, sheet #faf8f4, text #181715');
-await shot(desk, 'console-light.png');
 
 // ---- the phone, mobile emulation, plain http on a LAN-like name
 const phone = await newPage('phone');
@@ -296,8 +299,8 @@ await waitFor(desk, "[...document.querySelectorAll('#in img.thumb')].some(i => i
   'blob: thumbnail of the PNG on the console');
 check(await evaluate(desk, "[...document.querySelectorAll('#in .item.has-thumb')].some(li => li.textContent.includes('pixel 64.png') && li.querySelector('.item-top .btn'))"),
   'thumbnail row with a View button');
-await waitFor(desk, "[...document.querySelectorAll('#in .item')].find(li => li.textContent.includes('photo 2.5MiB.jpg')).querySelector('img.thumb').hidden",
-  'a .jpg that does not decode gets no broken thumbnail');
+await waitFor(desk, "(li => li.querySelector('svg.thumb.icon[data-kind=image]') && !li.querySelector('img'))([...document.querySelectorAll('#in .item')].find(li => li.textContent.includes('photo 2.5MiB.jpg')))",
+  'a .jpg that does not decode: the image icon in place of a broken thumbnail');
 await desk.send('Page.bringToFront');
 await evaluate(desk, "[...document.querySelectorAll('#in img.thumb')].find(i => i.naturalWidth === 64).click(); true");
 await waitFor(desk, "!document.getElementById('lightbox').hidden && document.getElementById('lb-img').naturalWidth === 64", 'lightbox with the image');
@@ -322,6 +325,36 @@ for (const f of ['pixel 64.png', 'paper.pdf', 'tone.wav', '手机笔记 ✓.txt'
   check((await rowButtons(f)).length === 2, `${f}: View and Show in folder`);
 check(await evaluate(desk, "getComputedStyle(document.getElementById('pick')).display === 'none' && getComputedStyle(document.getElementById('drop')).display !== 'none'"),
   'console: the drop zone stays, no phone pickers');
+
+// a 56×56 tile left of every received file: the PNG itself, a line icon (SVG elements) for the others
+const tiles = await evaluate(desk, `[...document.querySelectorAll('#in .item')].map(li => {
+  const t = li.querySelectorAll(':scope > .thumb'), r = t[0] && t[0].getBoundingClientRect();
+  const label = t[0] && t[0].querySelector('text');
+  return { name: li.querySelector('.item-name').textContent, n: t.length, tag: t[0] && t[0].tagName.toLowerCase(),
+    kind: t[0] && t[0].dataset.kind, w: r && r.width, h: r && r.height, label: label ? label.textContent : '',
+    cursor: t[0] && getComputedStyle(t[0]).cursor, left: li.querySelector('.item-main').getBoundingClientRect().left,
+    ns: t[0] && t[0].namespaceURI };
+})`);
+const tile = name => tiles.find(t => t.name === name) || {};
+check(tiles.length === 6 && tiles.every(t => t.n === 1 && t.w === 56 && t.h === 56), 'every received file has one 56×56 tile: ' + JSON.stringify(tiles.map(t => [t.name, t.w, t.h])));
+check(new Set(tiles.map(t => t.left)).size === 1, 'names and status lines start at the same x on every row');
+check(tile('pixel 64.png').tag === 'img', 'the decodable PNG keeps its img.thumb');
+const want = { 'photo 2.5MiB.jpg': ['image', ''], 'paper.pdf': ['pdf', 'PDF'], 'tone.wav': ['audio', ''],
+  '手机笔记 ✓.txt': ['text', ''], 'archive.bin': ['other', 'BIN'] };
+for (const [name, [kind, label]] of Object.entries(want))
+  check(tile(name).tag === 'svg' && tile(name).ns === 'http://www.w3.org/2000/svg' && tile(name).kind === kind && tile(name).label === label,
+    `${name}: the ${kind} icon${label ? ` with "${label}"` : ''} (${JSON.stringify(tile(name))})`);
+check(['paper.pdf', 'tone.wav', '手机笔记 ✓.txt', 'photo 2.5MiB.jpg'].every(n => tile(n).cursor === 'pointer') && tile('archive.bin').cursor === 'default',
+  'icons that open a preview show a pointer; the .bin icon does not');
+await desk.send('Page.bringToFront');
+await shot(desk, 'console-light.png');
+// a real mouse click on an icon opens the same lightbox as View
+const clickTile = async name => {
+  const r = await evaluate(desk, `(() => { const t = [...document.querySelectorAll('#in .item')].find(li => li.querySelector('.item-name').textContent === ${JSON.stringify(name)}).querySelector(':scope > .thumb');
+    t.scrollIntoView({ block: 'center' }); const r = t.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()`);
+  for (const type of ['mousePressed', 'mouseReleased'])
+    await desk.send('Input.dispatchMouseEvent', { type, x: r.x, y: r.y, button: 'left', clickCount: 1 });
+};
 const view = name => evaluate(desk, `[...document.querySelectorAll('#in .item')].find(li => li.querySelector('.item-name').textContent === ${JSON.stringify(name)}).querySelector('.item-top .btn').click(), true`);
 const esc = async () => {
   for (const type of ['keyDown', 'keyUp'])
@@ -336,6 +369,18 @@ check(await evaluate(desk, "document.querySelectorAll('#lb-frame iframe').length
 await shot(desk, 'console-pdf.png');
 await esc();
 check(await evaluate(desk, "document.querySelector('#lb-frame iframe') === null"), 'closing removes the PDF frame');
+await clickTile('paper.pdf');
+await waitFor(desk, "!document.getElementById('lightbox').hidden && (document.querySelector('#lb-frame iframe.lb-pdf') || {}).src?.startsWith('blob:')", 'a click on the PDF icon opens the PDF');
+await esc();
+await clickTile('手机笔记 ✓.txt');
+await waitFor(desk, `!document.getElementById('lb-text').hidden && document.getElementById('lb-text').textContent === ${JSON.stringify(noteText)}`, 'a click on the text icon opens the text');
+await esc();
+await clickTile('tone.wav');
+await waitFor(desk, "!document.getElementById('lb-audio').hidden && document.getElementById('lb-audio').src.startsWith('blob:')", 'a click on the audio icon opens the player');
+await esc();
+await clickTile('archive.bin');
+await sleep(400);
+check(await evaluate(desk, "document.getElementById('lightbox').hidden"), 'a click on the .bin icon opens nothing');
 // text: shown with textContent, the HTML in it stays text
 await view('手机笔记 ✓.txt');
 await waitFor(desk, "!document.getElementById('lightbox').hidden && !document.getElementById('lb-text').hidden", 'text in the lightbox');
@@ -356,8 +401,9 @@ await phone.send('Page.bringToFront');
 await evaluate(desk, "[...document.querySelectorAll('#out .item .btn')].forEach(b => b.click()); true");
 await waitFor(phone, "document.querySelectorAll('#out .item').length === 0 && !document.getElementById('out-empty').hidden",
   'the phone\'s list empties (#out-empty visible) after the console removed both files', 10000);
-check(await evaluate(desk, "document.querySelectorAll('#out .item').length === 0 && document.querySelectorAll('#transfers .item').length === 0"),
-  'console: nothing left to send, no leftover transfer row');
+// the console redraws from its own long poll (a background tab here): wait for it as well
+await waitFor(desk, "document.querySelectorAll('#out .item').length === 0 && document.querySelectorAll('#transfers .item').length === 0",
+  'console: nothing left to send, no leftover transfer row', 5000);
 
 // back to the page (focus, visibility, network): the phone asks for a fresh snapshot (v=0) at once
 await sleep(1700);
@@ -382,6 +428,11 @@ await sleep(600);
 const darkColours = await evaluate(desk, "[getComputedStyle(document.body).backgroundColor, getComputedStyle(document.querySelector('.sheet')).backgroundColor, getComputedStyle(document.querySelector('.title')).color].join(' / ')");
 check(darkColours === 'rgb(11, 13, 14) / rgb(17, 19, 21) / rgb(240, 238, 232)', 'dark theme: page #0b0d0e, sheet #111315, text #f0eee8: ' + darkColours);
 await shot(desk, 'console-dark.png');
+
+// the page, its style, script and the WASM came gzip compressed (Accept-Encoding from Chrome)
+const gzipped = p => Object.fromEntries(['/', '/style.css', '/app.js', '/beam_crypto.wasm'].map(path => [path, p.encodings.get(path)]));
+for (const p of [desk, phone])
+  check(Object.values(gzipped(p)).every(e => e === 'gzip'), `${p.name}: Content-Encoding gzip for the page, style, script and WASM: ${JSON.stringify(gzipped(p))}`);
 
 // ---- everything observed in normal use
 const pages = [desk, phone];
@@ -430,7 +481,9 @@ try { rmSync(tmp, { recursive: true, force: true }); } catch (_) { /* Chrome may
 console.log(`browser: ${ver}: console page + phone page (390 px, not a secure context, no crypto.subtle): ` +
   `phone pickers (photos & videos, any file, camera); 6 encrypted uploads through them (JPG 2.5 MiB, UTF-8 TXT, PNG from the camera input, ` +
   `PDF, WAV, .bin), AEAD download (3 MiB, 4 chunks) and one-time direct download, SHA-256 equal; texts both ways; ` +
-  `console: blob: thumbnail, image / PDF / text / audio lightbox (Esc, backdrop), Show in folder on every file, removal reaches the phone at once; ` +
+  `console: a 56×56 tile on every received file (the PNG's blob: thumbnail; SVG icons for the broken JPG, PDF, WAV, TXT, .bin), ` +
+  `image / PDF / text / audio lightbox from View and from the icons (Esc, backdrop), Show in folder on every file, removal reaches the phone at once; ` +
+  `page, style, script and WASM sent with Content-Encoding: gzip; ` +
   `focus resyncs the phone; ${nreq} requests, 0 console errors or warnings, 0 HTTP errors, 0 failed, ` +
   `0 outside the beam origin (${internal.length} load(s) of Chrome's built-in PDF viewer); CSP refused an injected inline script and a fetch to another site (${blockedOutside ? 'reported' : 'never reached the network'}); ` +
   `stop from the console wiped the keys (${checks} checks)`);

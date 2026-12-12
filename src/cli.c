@@ -105,9 +105,9 @@ int main(int argc, char **argv)
             printf("beam %s\n", BEAM_VERSION);
             return 0;
         } else if (!strcmp(a, "--selftest")) {
-            int f = beam_selftest();
+            int f = beam_selftest() + beam_server_assets_check();
             printf("beam %s selftest: SHA-256, HMAC-SHA256, HKDF-SHA256, ChaCha20, Poly1305, ChaCha20-Poly1305, "
-                   "base64url, QR encoder, file name sanitizer: %s\n",
+                   "base64url, QR encoder, file name sanitizer, embedded web assets (gunzip): %s\n",
                    BEAM_VERSION, f ? "FAIL" : "PASS");
             if (f) fprintf(stderr, "beam: %d known-answer test(s) failed\n", f);
             return f ? 1 : 0;
