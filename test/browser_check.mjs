@@ -11,6 +11,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, existsSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { deflateSync } from 'node:zlib';
 
 const [beamPath, chromePath, shotDir] = process.argv.slice(2);
 if (!beamPath || !chromePath) {
@@ -28,6 +29,35 @@ const check = (ok, msg) => { checks++; if (!ok) fail(msg); };
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const sha = b => createHash('sha256').update(b).digest('hex');
 
+// A real RGB PNG (w x h), so that the console's thumbnail can be checked by its size.
+function crc32(buf) {
+  let crc = 0xffffffff;
+  for (const b of buf) {
+    let c = (crc ^ b) & 0xff;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    crc = (crc >>> 8) ^ c;
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+function png(w, h) {
+  const rows = Buffer.alloc((w * 3 + 1) * h);
+  for (let y = 0; y < h; y++)
+    for (let x = 0; x < w; x++) {
+      const o = y * (w * 3 + 1) + 1 + x * 3;
+      rows[o] = x * 4; rows[o + 1] = y * 4; rows[o + 2] = 160;
+    }
+  const chunk = (type, data) => {
+    const td = Buffer.concat([Buffer.from(type), data]), len = Buffer.alloc(4), crc = Buffer.alloc(4);
+    len.writeUInt32BE(data.length);
+    crc.writeUInt32BE(crc32(td));
+    return Buffer.concat([len, td, crc]);
+  };
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(w, 0); ihdr.writeUInt32BE(h, 4); ihdr[8] = 8; ihdr[9] = 2;
+  return Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), chunk('IHDR', ihdr),
+    chunk('IDAT', deflateSync(rows)), chunk('IEND', Buffer.alloc(0))]);
+}
+
 const tmp = mkdtempSync(join(tmpdir(), 'beam-browser-'));
 const inbox = join(tmp, 'inbox'), dl = join(tmp, 'downloads'), profile = join(tmp, 'profile');
 for (const d of [inbox, dl, profile]) mkdirSync(d);
@@ -35,12 +65,14 @@ const files = {
   queued: join(tmp, 'queued 3MiB.bin'),
   photo: join(tmp, 'photo 2.5MiB.jpg'),
   zh: join(tmp, '手机笔记 ✓.txt'),
-  drop: join(tmp, 'dropped-from-desktop.bin')
+  drop: join(tmp, 'dropped-from-desktop.bin'),
+  png: join(tmp, 'pixel 64.png')
 };
 writeFileSync(files.queued, randomBytes(3 * 1048576 + 4321));
 writeFileSync(files.photo, randomBytes(2.5 * 1048576));
 writeFileSync(files.zh, '这是手机上的笔记，经 beam_crypto.wasm 加密上传。\n');
 writeFileSync(files.drop, randomBytes(700000));
+writeFileSync(files.png, png(64, 64));
 
 // ---- beam
 const beam = spawn(resolve(beamPath), ['--bind', '127.0.0.1', '-o', inbox, '-t', '来自电脑的预置消息 ✓', files.queued],
@@ -205,6 +237,47 @@ await waitFor(phone, "[...document.querySelectorAll('#out .item-name')].some(e =
 await evaluate(phone, "document.getElementById('direct').checked = true; [...document.querySelectorAll('#out .item')].find(li => li.textContent.includes('dropped-from-desktop.bin')).querySelector('.btn').click(); true");
 const got2 = await waitDownload('dropped-from-desktop.bin');
 check(sha(got2) === sha(readFileSync(files.drop)), 'direct one-time download: SHA-256 equal');
+check(await evaluate(desk, "document.querySelectorAll('#transfers .item').length === 0"),
+  'a finished drop leaves no duplicate row in the console\'s transfer list');
+
+// a PNG from the phone: a blob: thumbnail on the console, a lightbox closed by Esc and by the backdrop
+await setFiles(phone, [files.png]);
+await waitFor(phone, "document.querySelectorAll('#transfers .item-meta.ok').length === 3", 'PNG uploaded');
+await waitFor(desk, "[...document.querySelectorAll('#in img.thumb')].some(i => i.src.startsWith('blob:') && i.naturalWidth === 64)",
+  'blob: thumbnail of the PNG on the console');
+check(await evaluate(desk, "[...document.querySelectorAll('#in .item.has-thumb')].some(li => li.textContent.includes('pixel 64.png') && li.querySelector('.item-top .btn'))"),
+  'thumbnail row with a View button');
+await waitFor(desk, "[...document.querySelectorAll('#in .item')].find(li => li.textContent.includes('photo 2.5MiB.jpg')).querySelector('img.thumb').hidden",
+  'a .jpg that does not decode gets no broken thumbnail');
+await desk.send('Page.bringToFront');
+await evaluate(desk, "[...document.querySelectorAll('#in img.thumb')].find(i => i.naturalWidth === 64).click(); true");
+await waitFor(desk, "!document.getElementById('lightbox').hidden && document.getElementById('lb-img').naturalWidth === 64", 'lightbox with the image');
+check(await evaluate(desk, "document.getElementById('lb-name').textContent === 'pixel 64.png' && document.getElementById('lb-img').src.startsWith('blob:') && document.activeElement === document.getElementById('lb-close')"),
+  'lightbox: name, blob: image, focus on Close');
+await shot(desk, 'console-lightbox.png');
+for (const type of ['keyDown', 'keyUp'])
+  await desk.send('Input.dispatchKeyEvent', { type, key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27, nativeVirtualKeyCode: 27 });
+await waitFor(desk, "document.getElementById('lightbox').hidden", 'Esc closes the lightbox');
+await evaluate(desk, "[...document.querySelectorAll('#in .item')].find(li => li.textContent.includes('pixel 64.png')).querySelector('.item-top .btn').click(); true");
+await waitFor(desk, "!document.getElementById('lightbox').hidden", 'View opens the lightbox');
+await evaluate(desk, "document.getElementById('lightbox').click(); true");
+check(await evaluate(desk, "document.getElementById('lightbox').hidden"), 'a click on the backdrop closes the lightbox');
+
+// removed on the console: gone from the phone at once, nothing left behind on the console
+await phone.send('Page.bringToFront');
+await evaluate(desk, "[...document.querySelectorAll('#out .item .btn')].forEach(b => b.click()); true");
+await waitFor(phone, "document.querySelectorAll('#out .item').length === 0 && !document.getElementById('out-empty').hidden",
+  'the phone\'s list empties (#out-empty visible) after the console removed both files', 10000);
+check(await evaluate(desk, "document.querySelectorAll('#out .item').length === 0 && document.querySelectorAll('#transfers .item').length === 0"),
+  'console: nothing left to send, no leftover transfer row');
+
+// back to the page (focus, visibility, network): the phone asks for a fresh snapshot (v=0) at once
+await sleep(1700);
+const kicks = () => phone.requests.filter(u => /\/api\/state\?v=0&/.test(u)).length;
+const kicksBefore = kicks();
+await evaluate(phone, "window.dispatchEvent(new Event('focus')); true");
+for (let i = 0; i < 30 && kicks() === kicksBefore; i++) await sleep(100);
+check(kicks() > kicksBefore, 'focus on the phone page drops the waiting poll and asks for v=0 at once');
 
 // language and theme, shared with acuens.github.io
 await evaluate(phone, "document.getElementById('btn-en').click(); document.getElementById('btn-theme').click(); true");
@@ -263,7 +336,8 @@ chrome.kill();
 await sleep(300);
 try { rmSync(tmp, { recursive: true, force: true }); } catch (_) { /* Chrome may still hold its profile */ }
 console.log(`browser: ${ver}: console page + phone page (390 px, not a secure context, no crypto.subtle): ` +
-  `2 encrypted uploads (2.5 MiB, 3 chunks; UTF-8 name), AEAD download (3 MiB, 4 chunks) and one-time direct download, ` +
-  `SHA-256 equal; texts both ways; ${nreq} requests, 0 console errors or warnings, 0 HTTP errors, 0 failed, ` +
+  `3 encrypted uploads (2.5 MiB, 3 chunks; UTF-8 name; PNG), AEAD download (3 MiB, 4 chunks) and one-time direct download, ` +
+  `SHA-256 equal; texts both ways; console: blob: thumbnail, lightbox (Esc, backdrop), removal reaches the phone at once; ` +
+  `focus resyncs the phone; ${nreq} requests, 0 console errors or warnings, 0 HTTP errors, 0 failed, ` +
   `0 outside the beam origin; CSP refused an injected inline script and a fetch to another site (${blockedOutside ? 'reported' : 'never reached the network'}); ` +
   `stop from the console wiped the keys (${checks} checks)`);

@@ -33,6 +33,7 @@ import sys
 import tempfile
 import threading
 import time
+import zlib
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import beam_ref as R  # noqa: E402
@@ -400,6 +401,110 @@ def can_bind(addr):
         return False
 
 
+def tiny_png(w=8, h=8):
+    """A valid RGB PNG, built here so the test needs no image file."""
+    rows = b"".join(b"\x00" + b"".join(bytes(((x * 37) & 255, (y * 59) & 255, 160)) for x in range(w)) for y in range(h))
+
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) +
+            chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
+
+
+def check_previews(b, phone, host, inbox):
+    """GET /api/host/in/<id>: raster images inline, everything else (SVG above all) as an
+    attachment, never for a phone; POST /api/host/inbox/open is console-only too."""
+    png = tiny_png()
+    svg = b'<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>'
+    for name, data in (("pixel.png", png), ("drawing.svg", svg), ("PHOTO.JPEG", b"not really a jpeg")):
+        st, j = phone.upload(name, data)
+        check(st == 200 and j.get("done") == 1, f"upload {name}")
+    ids = {f["name"]: f["id"] for f in host.state()["in"] if f["st"] == "ok"}
+    st, h, body = host.req("GET", f"/api/host/in/{ids['pixel.png']}")
+    check(st == 200 and h["content-type"] == "image/png" and body == png and "content-disposition" not in h,
+          f"PNG preview: 200 image/png inline, same bytes ({st} {h.get('content-type')})")
+    check(h.get("x-content-type-options") == "nosniff" and h.get("cache-control") == "no-store", "preview headers")
+    st, h, body = host.req("GET", f"/api/host/in/{ids['drawing.svg']}")
+    check(st == 200 and h["content-type"] == "application/octet-stream" and body == svg and
+          h.get("content-disposition", "").startswith("attachment;"), "SVG: application/octet-stream, attachment")
+    st, h, _ = host.req("GET", f"/api/host/in/{ids['PHOTO.JPEG']}")
+    check(st == 200 and h["content-type"] == "image/jpeg", "upper-case .JPEG is an image/jpeg")
+    st, _, body = phone.req("GET", f"/api/host/in/{ids['pixel.png']}")
+    check(st == 403 and json.loads(body)["err"] == "host", "a phone reading a received file: 403 host")
+    check(phone.raw("GET", f"/api/host/in/{ids['pixel.png']}")[0] == 401, "without authentication: 401")
+    st, _, body = phone.req("POST", "/api/host/inbox/open")
+    check(st == 403 and json.loads(body)["err"] == "host", "a phone opening the inbox folder: 403 host")
+    check(phone.raw("POST", "/api/host/inbox/open")[0] == 401, "opening the folder without authentication: 401")
+    check(host.req("GET", "/api/host/in/999999")[0] == 404, "unknown received file: 404")
+    os.unlink(os.path.join(inbox, "pixel.png"))
+    st, _, body = host.req("GET", f"/api/host/in/{ids['pixel.png']}")
+    check(st == 410 and json.loads(body)["err"] == "file", "received file deleted on disk: 410 file")
+    for name in ("drawing.svg", "PHOTO.JPEG"):
+        os.unlink(os.path.join(inbox, name))
+    print("e2e: console previews: PNG inline (image/png, same bytes), SVG and other types only as attachments, "
+          "403 for phones, 410 once deleted on disk; inbox/open refused to phones")
+
+
+def check_out_sync(exe, tmp):
+    """Removing a file for the phone, on the console or on disk, ends its tickets and
+    reaches a waiting long poll at once."""
+    cli_file = os.path.join(tmp, "cli-queued.bin")
+    open(cli_file, "wb").write(os.urandom(5000))
+    inbox = os.path.join(tmp, "inbox-sync")
+    os.mkdir(inbox)
+    b = Beam(exe, ["--bind", "127.0.0.1", "-o", inbox, cli_file], tmp)
+    phone = Client(b.port, b.K)
+    host = Client(b.port, b.K, H=b.H)
+    st, _, body = host.req("POST", "/api/host/add", b"dropped", {"X-Beam-Name": "dropped.bin"})
+    dropped = json.loads(body)["id"]
+    s = phone.state()
+    out = {f["name"]: f["id"] for f in s["out"]}
+    check(set(out) == {"cli-queued.bin", "dropped.bin"}, f"two files for the phone: {list(out)}")
+
+    def ticket(fid):
+        st, _, env = phone.req("POST", f"/api/dl/{fid}/ticket")
+        check(st == 200, "ticket")
+        return phone.open(R.KIND_TICKET, env).decode()
+
+    def waiting_poll(ver, since):
+        box = {}
+        poller = Client(b.port, b.K)
+
+        def run():
+            t0 = time.time()
+            box["state"] = poller.state(ver, since)
+            box["secs"] = time.time() - t0
+        th = threading.Thread(target=run)
+        th.start()
+        time.sleep(0.4)  # the poll is waiting on the server
+        return th, box
+
+    last = max([m["id"] for m in s["msgs"]] or [0])
+    tok_drop, tok_cli = ticket(dropped), ticket(out["cli-queued.bin"])
+    th, box = waiting_poll(phone.state()["ver"], last)
+    check(host.req("POST", f"/api/host/del/{dropped}")[0] == 200, "console removes the dropped file")
+    th.join(10)
+    check("state" in box and box["secs"] < 3 and dropped not in {f["id"] for f in box["state"]["out"]},
+          "a waiting long poll returns at once without the removed file")
+    check(phone.raw("GET", f"/d/{tok_drop}/dropped.bin")[0] == 403, "its direct ticket is revoked (403)")
+    removed_secs = box["secs"]
+
+    ver = phone.state()["ver"]
+    th, box = waiting_poll(ver, last)
+    os.unlink(cli_file)
+    th.join(10)
+    check("state" in box and box["state"]["out"] == [] and box["state"]["ver"] > ver and box["secs"] < 4,
+          f"command-line file deleted on disk: the phone's list empties within seconds ({box.get('secs')})")
+    check(phone.raw("GET", f"/d/{tok_cli}/cli-queued.bin")[0] == 403, "its direct ticket is revoked too (403)")
+    host.req("POST", "/api/host/stop")
+    code, log = b.wait()
+    check(code == 0 and "unqueued cli-queued.bin: no longer on disk" in log, "log line for the vanished file")
+    print(f"e2e: removed on the console: the waiting long poll answered in {removed_secs:.2f} s, ticket revoked; "
+          f"deleted on disk: the phone's list emptied in {box['secs']:.2f} s (reap runs every second), ver increased, "
+          f"ticket revoked")
+
+
 def check_server(exe, big_mib):
     tmp = tempfile.mkdtemp(prefix="beam-e2e-")
     inbox = os.path.join(tmp, "inbox")
@@ -592,6 +697,8 @@ def check_server(exe, big_mib):
     t1.join()
     check(s["msgs"] and s["msgs"][-1]["text"] == "wake" and time.time() - t0 < 5, "long poll wakes on a new message")
 
+    check_previews(b, phone, host, inbox)
+
     # ---- QR code served to the console (SVG)
     st, h, svg = host.req("GET", "/api/host/qr.svg?ip=127.0.0.1")
     check(st == 200 and h["content-type"] == "image/svg+xml", "QR SVG")
@@ -635,6 +742,8 @@ def check_server(exe, big_mib):
     print(f"e2e: live server: {refused} refusal checks ({remote}); uploads 0 B / 70 KB / 3.5 MiB (4 chunks) / traversal / "
           f"reserved / duplicate names in {up_secs:.1f} s; 4.5 MiB download (5 chunks) in {dn_secs:.1f} s; one-time direct "
           f"link; console drop; texts both ways; terminal and SVG QR codes decode{big_note}{mem_note}")
+
+    check_out_sync(exe, tmp)
 
     # ---- Ctrl+C (SIGINT / CTRL_BREAK): .part deleted, clean exit
     b2 = Beam(exe, ["--bind", "127.0.0.1", "-o", inbox], tmp)

@@ -1349,19 +1349,31 @@ static void pct_encode(const char *s, char *out, size_t cap)
     out[o] = 0;
 }
 
+/* "Content-Disposition: attachment" with an ASCII fallback and the UTF-8 name (RFC 6266). */
+static void attachment_header(const char *name, char *extra, size_t cap)
+{
+    char ascii[BEAM_NAME_MAX + 1], enc[BEAM_NAME_MAX * 3 + 1];
+    size_t k;
+    for (k = 0; name[k] && k < BEAM_NAME_MAX; k++) {
+        uint8_t ch = (uint8_t)name[k];
+        ascii[k] = (ch < 0x20 || ch >= 0x7f || ch == '"' || ch == '\\' || ch == ';') ? '_' : (char)ch;
+    }
+    ascii[k] = 0;
+    pct_encode(name, enc, sizeof enc);
+    snprintf(extra, cap, "Content-Disposition: attachment; filename=\"%s\"; filename*=UTF-8''%s\r\n", ascii, enc);
+}
+
 /* GET /d/<token>/<name>: a direct, unencrypted stream for a browser download. */
 static void get_direct(conn *c, req *r)
 {
     const char *tok = r->path + 3;
-    char path[PATH_CAP], name[BEAM_NAME_MAX + 1], ascii[BEAM_NAME_MAX + 1], enc[BEAM_NAME_MAX * 3 + 1],
-        extra[BEAM_NAME_MAX * 4 + 160];
+    char path[PATH_CAP], name[BEAM_NAME_MAX + 1], extra[BEAM_NAME_MAX * 4 + 160];
     ticket_t *t = NULL;
     uint32_t out_id = 0;
     uint64_t size, sent = 0, now = plat_mono_ms(), t0 = now;
     uint8_t *buf;
     bfile f;
     int i, found = -1;
-    size_t k;
     if (strlen(tok) < 33 || tok[32] != '/') {
         respond_err(c, r, 404, "ticket");
         return;
@@ -1383,13 +1395,7 @@ static void get_direct(conn *c, req *r)
         respond_err(c, r, 410, "file");
         return;
     }
-    for (k = 0; name[k]; k++) {
-        uint8_t ch = (uint8_t)name[k];
-        ascii[k] = (ch < 0x20 || ch >= 0x7f || ch == '"' || ch == '\\' || ch == ';') ? '_' : (char)ch;
-    }
-    ascii[k] = 0;
-    pct_encode(name, enc, sizeof enc);
-    snprintf(extra, sizeof extra, "Content-Disposition: attachment; filename=\"%s\"; filename*=UTF-8''%s\r\n", ascii, enc);
+    attachment_header(name, extra, sizeof extra);
     buf = (uint8_t *)malloc(FILE_BUF);
     if (!buf) {
         plat_close(f);
@@ -1521,12 +1527,21 @@ static void host_add(conn *c, req *r)
     }
 }
 
+/* G.lock held: direct-download tickets for a file that leaves the list stop working. */
+static void revoke_tickets(uint32_t out_id)
+{
+    int i;
+    for (i = 0; i < TICKET_MAX; i++)
+        if (G.tickets[i].used && G.tickets[i].out_id == out_id) beam_memzero(&G.tickets[i], sizeof G.tickets[i]);
+}
+
 static void host_del(conn *c, req *r, uint32_t id)
 {
     int i, found = 0;
     plat_mutex_lock(&G.lock);
     for (i = 0; i < G.nout; i++)
         if (G.out[i].id == id) {
+            revoke_tickets(id);
             if (G.out[i].temp) plat_remove(G.out[i].path);
             free(G.out[i].path);
             memmove(G.out + i, G.out + i + 1, sizeof G.out[0] * (size_t)(G.nout - i - 1));
@@ -1537,6 +1552,79 @@ static void host_del(conn *c, req *r, uint32_t id)
         }
     plat_mutex_unlock(&G.lock);
     respond_json(c, r, found ? 200 : 410, found ? "{\"ok\":1}" : "{\"err\":\"file\"}");
+}
+
+/* Raster image types a browser may show inline. Anything else, SVG and HTML above all
+   (they can carry script), is only ever sent as an attachment. */
+static const char *image_type(const char *name)
+{
+    static const char *const map[][2] = {{".png", "image/png"},   {".jpg", "image/jpeg"}, {".jpeg", "image/jpeg"},
+                                         {".webp", "image/webp"}, {".gif", "image/gif"},  {".bmp", "image/bmp"},
+                                         {".avif", "image/avif"}, {".ico", "image/x-icon"}};
+    const char *dot = strrchr(name, '.');
+    size_t i;
+    if (!dot) return NULL;
+    for (i = 0; i < sizeof map / sizeof map[0]; i++)
+        if (ieq(dot, map[i][0])) return map[i][1];
+    return NULL;
+}
+
+/* GET /api/host/in/<id>: a received file, for the console's preview. Only files whose
+   upload completed, by their sanitized name inside the inbox, still of the received size. */
+static void host_in_file(conn *c, req *r, uint32_t id)
+{
+    char name[BEAM_NAME_MAX + 1], path[PATH_CAP], extra[BEAM_NAME_MAX * 4 + 160];
+    const char *type;
+    uint64_t want = 0, size, sent = 0;
+    uint8_t *buf;
+    in_t *f;
+    bfile fd;
+    int found = 0;
+    plat_mutex_lock(&G.lock);
+    f = find_in(id);
+    if (f && f->st == 1) {
+        memcpy(name, f->name, sizeof name);
+        path_join(path, G.inbox, name);
+        want = f->size;
+        found = 1;
+    }
+    plat_mutex_unlock(&G.lock);
+    if (!found) {
+        respond_err(c, r, 404, "file");
+        return;
+    }
+    fd = plat_open_read(path, &size);
+    if (fd == BFILE_BAD || size != want) { /* moved, deleted or replaced on disk since */
+        if (fd != BFILE_BAD) plat_close(fd);
+        respond_err(c, r, 410, "file");
+        return;
+    }
+    type = image_type(name);
+    extra[0] = 0;
+    if (!type) attachment_header(name, extra, sizeof extra);
+    buf = (uint8_t *)malloc(FILE_BUF);
+    if (!buf) {
+        plat_close(fd);
+        respond_err(c, r, 500, "memory");
+        return;
+    }
+    if (!send_head(c, r, 200, type ? type : "application/octet-stream", size, extra[0] ? extra : NULL))
+        while (sent < size) {
+            size_t n = size - sent < FILE_BUF ? (size_t)(size - sent) : FILE_BUF;
+            if (read_full(fd, buf, n) || plat_send_all(c->s, buf, n)) break;
+            sent += n;
+        }
+    if (sent != size) c->close = 1;
+    plat_close(fd);
+    beam_memzero(buf, FILE_BUF);
+    free(buf);
+}
+
+/* POST /api/host/inbox/open: shows the inbox in the file manager. No path from the client. */
+static void host_inbox_open(conn *c, req *r)
+{
+    if (plat_open_dir(G.inbox)) respond_err(c, r, 500, "open");
+    else respond_json(c, r, 200, "{\"ok\":1}");
 }
 
 static int ip_allowed(uint32_t ip)
@@ -1751,6 +1839,8 @@ static void handle(conn *c, req *r)
     else if (!strcmp(p, "/api/host/qr.svg") && get) host_qr(c, r);
     else if (!strcmp(p, "/api/host/add") && post) host_add(c, r);
     else if (starts(p, "/api/host/del/") && post && !parse_u32(p + 14, &a, &e) && !*e) host_del(c, r, a);
+    else if (starts(p, "/api/host/in/") && get && !parse_u32(p + 13, &a, &e) && !*e) host_in_file(c, r, a);
+    else if (!strcmp(p, "/api/host/inbox/open") && post) host_inbox_open(c, r);
     else if (!strcmp(p, "/api/host/clip/send") && post) host_clip_send(c, r);
     else if (starts(p, "/api/host/clip/set/") && post && !parse_u32(p + 19, &a, &e) && !*e) host_clip_set(c, r, a);
     else if (!strcmp(p, "/api/host/stop") && post) {
@@ -1979,6 +2069,26 @@ static void reap(void)
         if (G.ups[i].used && !G.ups[i].busy && now - G.ups[i].last > UP_IDLE_MS) up_fail(&G.ups[i], "no data for 60 s");
     for (i = 0; i < TICKET_MAX; i++)
         if (G.tickets[i].used && G.tickets[i].expires < now) beam_memzero(&G.tickets[i], sizeof G.tickets[i]);
+    for (i = 0; i < G.nout;) {
+        out_t *o = &G.out[i];
+        uint64_t sz;
+        if (!o->temp) { /* a file named on the command line, read in place */
+            if (plat_file_size(o->path, &sz)) {
+                beam_log("unqueued %s: no longer on disk", o->name);
+                revoke_tickets(o->id);
+                free(o->path);
+                memmove(G.out + i, G.out + i + 1, sizeof G.out[0] * (size_t)(G.nout - i - 1));
+                G.nout--;
+                bump();
+                continue;
+            }
+            if (sz != o->size) {
+                o->size = sz;
+                bump();
+            }
+        }
+        i++;
+    }
     plat_mutex_unlock(&G.lock);
 }
 

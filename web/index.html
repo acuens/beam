@@ -50,7 +50,10 @@
         <div class="pills" id="ips" role="group"></div>
         <div class="label" data-t="phoneUrl"></div>
         <code class="mono url" id="phone-url"></code>
-        <div class="label" data-t="inboxLabel"></div>
+        <div class="label-row">
+          <span class="label" data-t="inboxLabel"></span>
+          <button type="button" class="btn small" id="open-inbox" data-t="openFolder"></button>
+        </div>
         <code class="mono url" id="inbox"></code>
       </div>
     </section>
@@ -108,5 +111,17 @@
       <a class="foot-link" href="https://github.com/acuens/beam" rel="noopener noreferrer">github.com/acuens/beam</a>
     </footer>
   </main>
+
+  <div class="lightbox" id="lightbox" role="dialog" aria-modal="true" aria-labelledby="lb-name" hidden>
+    <div class="lb-panel">
+      <img class="lb-img" id="lb-img" alt="">
+      <div class="lb-bar">
+        <span class="lb-name" id="lb-name"></span>
+        <span class="lb-size tnum" id="lb-size"></span>
+        <button type="button" class="btn small" id="lb-open" data-t="openTab"></button>
+        <button type="button" class="btn small" id="lb-close" data-t="close"></button>
+      </div>
+    </div>
+  </div>
 </body>
 </html>

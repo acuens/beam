@@ -570,12 +570,14 @@ static void reap(void *arg)
     while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
 }
 
-int plat_open_url(const char *url)
+/* open (macOS) or xdg-open with one argument, no shell, output discarded, reaped in the
+   background. */
+static int spawn_opener(const char *arg)
 {
 #if defined(__APPLE__)
-    char *const argv[] = {(char *)"open", (char *)url, NULL};
+    char *const argv[] = {(char *)"open", (char *)arg, NULL};
 #else
-    char *const argv[] = {(char *)"xdg-open", (char *)url, NULL};
+    char *const argv[] = {(char *)"xdg-open", (char *)arg, NULL};
 #endif
     posix_spawn_file_actions_t fa;
     pid_t pid;
@@ -588,6 +590,15 @@ int plat_open_url(const char *url)
     if (rc) return -1;
     if (plat_thread(reap, (void *)(intptr_t)pid)) reap((void *)(intptr_t)pid);
     return 0;
+}
+
+int plat_open_url(const char *url) { return spawn_opener(url); }
+
+int plat_open_dir(const char *dir)
+{
+    /* an absolute path to an existing directory: never an option, never a file */
+    if (dir[0] != '/' || !plat_is_dir(dir)) return -1;
+    return spawn_opener(dir);
 }
 
 static void (*stop_fn)(void);

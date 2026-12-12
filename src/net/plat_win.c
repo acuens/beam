@@ -534,6 +534,23 @@ int plat_open_url(const char *url)
     return r > 32 ? 0 : -1;
 }
 
+int plat_open_dir(const char *dir)
+{
+    wchar_t *w = wide(dir);
+    INT_PTR r;
+    DWORD a;
+    if (!w) return -1;
+    a = GetFileAttributesW(w);
+    if (a == INVALID_FILE_ATTRIBUTES || !(a & FILE_ATTRIBUTE_DIRECTORY)) {
+        free(w);
+        return -1;
+    }
+    /* "explore" opens a folder window; it cannot launch a program */
+    r = (INT_PTR)ShellExecuteW(NULL, L"explore", w, NULL, NULL, SW_SHOWNORMAL);
+    free(w);
+    return r > 32 ? 0 : -1;
+}
+
 static void (*stop_fn)(void);
 static volatile LONG stop_finished;
 

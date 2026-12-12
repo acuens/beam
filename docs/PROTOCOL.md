@@ -148,6 +148,8 @@ Memory stays bounded: each side holds one chunk (about 1 MiB) at a time.
 | `GET /d/<token>/<name>` | token | | the file, unencrypted, `Content-Disposition: attachment` |
 | `GET /api/host/info` | console | | addresses, port, inbox, mode (JSON) |
 | `GET /api/host/qr.svg?ip=<a.b.c.d>` | console | | the phone URL for that address as an SVG QR code |
+| `GET /api/host/in/<id>` | console | | a received file (upload complete, still of the received size in the inbox, else 404 / 410): `.png .jpg .jpeg .webp .gif .bmp .avif .ico` inline with their image type, anything else (SVG and HTML included) as `application/octet-stream` with `Content-Disposition: attachment` |
+| `POST /api/host/inbox/open` | console | | shows the inbox folder in the file manager (Windows `explore`, `open`, `xdg-open`); no path is taken from the client; 500 `{"err":"open"}` if that fails |
 | `POST /api/host/add` | console | the file; `X-Beam-Name: <percent-encoded name>` | `{"id":N}` |
 | `POST /api/host/del/<id>` | console | | `{"ok":1}` |
 | `POST /api/host/clip/send` | console | | the computer's clipboard text becomes a message |
@@ -201,6 +203,14 @@ For files too large to hold in a phone browser's memory (the page uses this abov
 envelope, and `GET /d/<token>/<name>` streams the file unencrypted to the browser's
 download manager. A token is valid for 10 minutes and is used up by one complete
 download. The page says plainly that this path is not encrypted.
+
+A file leaves the outgoing list when the console removes it, or, for a file named on
+the command line, within a second of being deleted on disk (the hub checks every
+second; a changed size is updated too). Either way its tickets are revoked and `ver`
+changes, so a waiting long poll answers at once. Clients bound each long poll by a
+deadline a little above 25 s (the page uses 32 s) and ask with `v=0` when they come
+back to the foreground, regain focus or the network, so that a phone that slept never
+keeps showing a stale list.
 
 ## 6. Limits
 

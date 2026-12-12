@@ -53,7 +53,8 @@ start; `--no-encrypt` is the same as `--plain`.
 default browser at `http://127.0.0.1:<port>/`. It shows a large QR code, every
 address of the computer (click one to switch the QR code; real Wi-Fi and Ethernet
 come first, VirtualBox, WSL, Docker, VPN and other virtual adapters last), the
-inbox path, files received from the phone with their SHA-256, the text stream with
+inbox path with an "Open folder" button, files received from the phone with their
+SHA-256 (images with a thumbnail and a full-size view), the text stream with
 "send this computer's clipboard" and "copy to this computer's clipboard", a drop
 zone for files to offer to the phone, and a button that stops beam safely. Started
 by a double-click, beam saves into `Downloads\beam` (or `beam-inbox` next to the

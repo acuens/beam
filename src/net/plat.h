@@ -115,6 +115,9 @@ int plat_stdout_tty(void);
 int plat_double_clicked(void);
 /* Opens a URL in the default browser, without a shell: 0 or -1. */
 int plat_open_url(const char *url);
+/* Shows a directory in the file manager (Windows "explore", macOS open, xdg-open);
+   never runs a file. 0 or -1. */
+int plat_open_dir(const char *dir);
 /* Calls fn (which must only set a flag) on Ctrl+C, SIGTERM or the console closing. */
 void plat_on_stop(void (*fn)(void));
 /* Tells a console close handler that the cleanup is finished. */

@@ -150,6 +150,8 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, a:focus-visib
 .host-side { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
 .host-side .lead { margin-bottom: 4px; }
 .label { font-size: 12.5px; color: var(--fg-muted); margin-top: 6px; }
+.label-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 6px; }
+.label-row .label { margin-top: 0; }
 .pills { display: flex; flex-wrap: wrap; gap: 6px; }
 .pill {
   font-size: 13px; padding: 5px 10px; border-radius: 999px; cursor: pointer;
@@ -219,6 +221,28 @@ textarea::placeholder { color: var(--fg-muted); }
 .item-meta.bad { color: var(--bad); }
 .item .btn { position: relative; flex: none; }
 .bar { position: absolute; left: 0; top: 0; bottom: 0; width: 0; background: var(--bar); transition: width 0.2s linear; }
+/* received files on the console: an image thumbnail, then name and status */
+.item-main { position: relative; flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 4px; }
+.item.has-thumb { flex-direction: row; align-items: center; gap: 12px; }
+.thumb {
+  position: relative; flex: none; display: block; width: 56px; height: 56px; object-fit: cover;
+  border-radius: 6px; border: 1px solid var(--line); background: var(--tag-bg); cursor: zoom-in;
+}
+
+/* ---- image lightbox (console) ---- */
+.lightbox {
+  position: fixed; inset: 0; z-index: 50;
+  display: flex; align-items: center; justify-content: center; padding: 16px;
+  background: rgba(8, 9, 10, 0.86);
+}
+.lb-panel { display: flex; flex-direction: column; align-items: center; gap: 12px; max-width: 100%; }
+.lb-img { display: block; max-width: 92vw; max-height: 82vh; object-fit: contain; border-radius: 6px; }
+.lb-bar {
+  display: flex; align-items: center; justify-content: center; gap: 10px; flex-wrap: wrap;
+  font-size: 14px; color: #f0eee8;
+}
+.lb-name { overflow-wrap: anywhere; }
+.lb-size { color: #b8b5ad; }
 .msg-text {
   font-size: 15px; line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word;
   user-select: text;

@@ -58,7 +58,14 @@ const COPY = {
     stopped: 'beam 已停止，会话密钥已抹除。可以关闭这个页面了。',
     authFail: '密钥不对或已失效（beam 每次启动都会换新密钥），请重新扫码。',
     stopConfirm: '停止 beam？未完成的传输会被删除，密钥会被抹除。',
-    tooLarge: '文字超过 1 MiB，发不了', sendFail: '发送失败：{e}', tagFail: '数据认证失败，已丢弃', truncated: '数据不完整，已丢弃'
+    tooLarge: '文字超过 1 MiB，发不了', sendFail: '发送失败：{e}', tagFail: '数据认证失败，已丢弃', truncated: '数据不完整，已丢弃',
+    view: '查看',
+    openTab: '新标签打开',
+    close: '关闭',
+    openFolder: '打开文件夹',
+    folderFail: '打不开收件文件夹',
+    previewFail: '无法显示这张图片',
+    previewGone: '这个文件已经不在收件文件夹里了'
   },
   en: {
     themeDark: 'Dark', themeLight: 'Light',
@@ -104,7 +111,14 @@ const COPY = {
     stopped: 'beam has stopped and wiped the session keys. You can close this page.',
     authFail: 'Wrong or expired key (beam makes a new one each time it starts): scan again.',
     stopConfirm: 'Stop beam? Unfinished transfers are deleted and the keys wiped.',
-    tooLarge: 'The text is over 1 MiB', sendFail: 'Not sent: {e}', tagFail: 'Authentication failed, data dropped', truncated: 'Incomplete data, dropped'
+    tooLarge: 'The text is over 1 MiB', sendFail: 'Not sent: {e}', tagFail: 'Authentication failed, data dropped', truncated: 'Incomplete data, dropped',
+    view: 'View',
+    openTab: 'Open in new tab',
+    close: 'Close',
+    openFolder: 'Open folder',
+    folderFail: 'Could not open the inbox folder',
+    previewFail: 'Could not show this image',
+    previewGone: 'The file is no longer in the inbox folder'
   }
 };
 
@@ -238,10 +252,10 @@ async function syncClock() {
   mode = j.mode === 'plain' ? 'plain' : 'aead';
 }
 
-async function api(method, target, body, extra) {
+async function api(method, target, body, extra, signal) {
   for (let attempt = 0; ; attempt++) {
     const headers = Object.assign(authHeaders(method, target), extra || {});
-    const r = await fetch(target, { method, headers, body, cache: 'no-store' });
+    const r = await fetch(target, { method, headers, body, cache: 'no-store', signal });
     if (r.status === 401 && attempt === 0) {
       const e = await r.clone().json().catch(() => ({}));
       if (e.err === 'clock' || e.err === 'replay') {
@@ -251,6 +265,12 @@ async function api(method, target, body, extra) {
     }
     return r;
   }
+}
+
+async function httpError(r) {
+  const e = new Error(await errOf(r));
+  e.status = r.status;
+  return e;
 }
 
 async function errOf(r) {
@@ -462,7 +482,9 @@ async function hostAdd(file, it) {
   const res = await xhrPost('/api/host/add', file, loaded => progress(it, loaded, t0), it,
     { 'X-Beam-Name': encodeURIComponent(file.name) });
   if (res.status !== 200) throw new Error(errText(res));
-  finish(it, () => `${fmtSize(file.size)} · ${t('upDone')}`, true);
+  // the file is now listed under "Waiting for the phone": no second, finished row up here
+  it.li.remove();
+  transfers.splice(transfers.indexOf(it), 1);
 }
 
 // ---- downloads: computer to phone ----
@@ -484,7 +506,7 @@ function saveBlob(blob, name) {
 
 async function aeadDownload(f, st) {
   const r = await api('GET', `/api/dl/${f.id}`);
-  if (!r.ok) throw new Error(await errOf(r));
+  if (!r.ok) throw await httpError(r);
   const sid = Number(r.headers.get('X-Beam-Stream'));
   const salt = hexBytes(r.headers.get('X-Beam-Salt') || '');
   const size = Number(r.headers.get('X-Beam-Size'));
@@ -533,7 +555,7 @@ async function aeadDownload(f, st) {
 
 async function directDownload(f) {
   const r = await api('POST', `/api/dl/${f.id}/ticket`);
-  if (!r.ok) throw new Error(await errOf(r));
+  if (!r.ok) throw await httpError(r);
   const tok = dec.decode(openMsg(KIND.TICKET, new Uint8Array(await r.arrayBuffer())));
   if (!/^[0-9a-f]{32}$/.test(tok)) throw new Error('ticket');
   const a = document.createElement('a');
@@ -562,6 +584,7 @@ async function download(f) {
   } catch (e) {
     st.text = () => t('failed', { e: e.message });
     st.bad = true;
+    if (e.status === 410) kickPoll(); // removed on the computer a moment ago
   }
   st.busy = false;
   renderOutStates();
@@ -571,6 +594,7 @@ function renderOut(force) {
   const sig = JSON.stringify(outFiles) + ui.lang;
   if (!force && sig === outSig) return;
   outSig = sig;
+  for (const id of [...dls.keys()]) if (!outFiles.some(f => f.id === id)) dls.delete(id);
   const ul = $('out');
   ul.textContent = '';
   outMeta.clear();
@@ -600,16 +624,99 @@ function renderOutStates() {
   }
 }
 
-// ---- received files (console) ----
+// ---- received files (console): images previewed through /api/host/in/<id> ----
 let inFiles = [];
+let inSig = '';
+const IMAGE_EXT = /\.(png|jpe?g|webp|gif|bmp|avif|ico)$/i; // the server's inline allow-list
+const PREVIEW_AUTO = 25 * 1048576; // larger images load only when asked
+const inPreviews = new Map(); // file id -> { url, promise, failed, img }
+let lbUrl = '', lbReturn = null;
+
+const previewable = f => f.st === 'ok' && IMAGE_EXT.test(f.name);
+
+function previewEntry(id) {
+  let p = inPreviews.get(id);
+  if (!p) {
+    p = { url: '', promise: null, failed: false, img: null };
+    inPreviews.set(id, p);
+  }
+  return p;
+}
+
+// The image as a blob: URL, fetched once with the console's credentials.
+function preview(f) {
+  const p = previewEntry(f.id);
+  if (p.url) return Promise.resolve(p.url);
+  if (!p.promise) {
+    p.failed = false;
+    p.promise = (async () => {
+      const r = await api('GET', `/api/host/in/${f.id}`);
+      if (!r.ok) throw await httpError(r);
+      const blob = await r.blob();
+      if (!blob.type.startsWith('image/')) throw new Error('type');
+      if (inPreviews.get(f.id) !== p || stopped) return ''; // dropped meanwhile
+      p.url = URL.createObjectURL(blob);
+      if (p.img) p.img.src = p.url;
+      return p.url;
+    })().catch(e => {
+      p.failed = true;
+      if (p.img) p.img.hidden = true;
+      throw e;
+    }).finally(() => { p.promise = null; });
+  }
+  return p.promise;
+}
+
+// Frees the images of files no longer listed (all of them without `keep`).
+function dropPreviews(keep) {
+  for (const [id, p] of inPreviews) {
+    if (keep && keep.has(id)) continue;
+    if (p.url) URL.revokeObjectURL(p.url);
+    inPreviews.delete(id);
+  }
+}
+
+async function openLightbox(f) {
+  let url;
+  try {
+    url = await preview(f);
+  } catch (e) {
+    flash(e.status === 404 || e.status === 410 ? t('previewGone') : t('previewFail'));
+    return;
+  }
+  if (!url || stopped) return;
+  lbUrl = url;
+  $('lb-img').src = url;
+  $('lb-img').alt = f.name;
+  $('lb-name').textContent = f.name;
+  $('lb-size').textContent = fmtSize(f.size);
+  lbReturn = document.activeElement;
+  $('lightbox').hidden = false;
+  $('lb-close').focus();
+}
+
+function closeLightbox() {
+  if ($('lightbox').hidden) return;
+  $('lightbox').hidden = true;
+  $('lb-img').removeAttribute('src');
+  lbUrl = '';
+  if (lbReturn && lbReturn.isConnected) lbReturn.focus();
+  lbReturn = null;
+}
+
 function renderIn() {
   if (!isHost) return;
+  const sig = JSON.stringify(inFiles) + ui.lang;
+  if (sig === inSig) return; // nothing changed: no redraw, no flicker
+  inSig = sig;
+  dropPreviews(new Set(inFiles.map(f => f.id)));
   const ul = $('in');
   ul.textContent = '';
   $('in-empty').hidden = inFiles.length > 0;
   for (const f of [...inFiles].reverse()) {
     const li = el('li', 'item');
     const bar = el('div', 'bar');
+    const main = el('div', 'item-main');
     const top = el('div', 'item-top');
     top.append(el('span', 'item-name', f.name));
     const meta = el('div', 'item-meta tnum');
@@ -625,7 +732,27 @@ function renderIn() {
       meta.textContent = `${t('inRecv')} · ${fmtSize(f.got)} / ${fmtSize(f.size)}`;
       bar.style.width = (f.size ? f.got * 100 / f.size : 0).toFixed(1) + '%';
     }
-    li.append(bar, top, meta);
+    li.append(bar);
+    if (previewable(f)) {
+      if (f.size <= PREVIEW_AUTO) {
+        const p = previewEntry(f.id);
+        const img = el('img', 'thumb');
+        img.alt = '';
+        img.width = 56;
+        img.height = 56;
+        img.addEventListener('click', () => openLightbox(f));
+        img.addEventListener('error', () => { img.hidden = true; }); // not a decodable image after all
+        p.img = img;
+        if (p.url) img.src = p.url;
+        else if (p.failed) img.hidden = true;
+        else if (!p.promise) preview(f).catch(() => {});
+        li.classList.add('has-thumb');
+        li.append(img);
+      }
+      top.append(button(t('view'), 'btn small', () => openLightbox(f)));
+    }
+    main.append(top, meta);
+    li.append(main);
     ul.append(li);
   }
 }
@@ -723,11 +850,34 @@ function apply(s) {
   }
 }
 
+// Each long poll has its own 32 s deadline (the server answers within 25 s): a phone that
+// slept or lost Wi-Fi does not stay on a half-open connection with a stale list.
+const POLL_DEADLINE = 32000;
+let pollCtl = null, pollStarted = 0, forceSync = false;
+
+// Ask for a fresh snapshot now (v=0 makes the server answer at once), dropping the poll in
+// flight unless it began a moment ago. Called when the page becomes visible, regains focus
+// or the network comes back, and after a download of a file that no longer exists.
+function kickPoll() {
+  if (stopped || !w) return;
+  forceSync = true;
+  if (pollCtl && Date.now() - pollStarted > 1500) {
+    pollCtl.kicked = true;
+    pollCtl.abort();
+  }
+}
+
 async function poll() {
   let fails = 0;
   while (!stopped) {
+    const ctl = new AbortController();
+    const timer = setTimeout(() => { ctl.timedOut = true; ctl.abort(); }, POLL_DEADLINE);
+    pollCtl = ctl;
+    pollStarted = Date.now();
+    const v = forceSync ? 0 : ver;
+    forceSync = false;
     try {
-      const r = await api('GET', `/api/state?v=${ver}&m=${lastMsg}`);
+      const r = await api('GET', `/api/state?v=${v}&m=${lastMsg}`, undefined, undefined, ctl.signal);
       if (r.status === 401 || r.status === 403) {
         banner(t('authFail'), 'auth');
         return;
@@ -739,10 +889,14 @@ async function poll() {
       fails = 0;
     } catch (e) {
       if (stopped) return;
+      if (ctl.kicked) continue; // back in view: ask again at once
       fails++;
       if (fails >= 2) banner(t('offline'), 'offline');
-      await sleep(Math.min(5000, 400 * fails));
+      if (!ctl.timedOut) await sleep(Math.min(5000, 400 * fails));
       if (fails % 3 === 0) await syncClock().catch(() => {});
+    } finally {
+      clearTimeout(timer);
+      if (pollCtl === ctl) pollCtl = null;
     }
   }
 }
@@ -788,6 +942,10 @@ async function initHost() {
   info = await r.json();
   $('inbox').textContent = info.inbox;
   await showQr(info.ip);
+  $('open-inbox').addEventListener('click', async () => {
+    const res = await api('POST', '/api/host/inbox/open').catch(() => null);
+    if (!res || !res.ok) flash(t('folderFail'));
+  });
   $('clip-send').addEventListener('click', async () => {
     const res = await api('POST', '/api/host/clip/send').catch(() => null);
     if (!res || !res.ok) flash(res && res.status === 404 ? t('clipEmpty') : t('noClip'));
@@ -801,10 +959,13 @@ async function initHost() {
 
 function shutdown() {
   stopped = true;
+  if (pollCtl) pollCtl.abort();
   if (w) w.beam_wasm_wipe();
   if (qrUrl) URL.revokeObjectURL(qrUrl);
   $('qr').removeAttribute('src');
-  for (const id of ['file', 'text', 'send-text', 'clip-send', 'stop']) $(id).disabled = true;
+  closeLightbox();
+  dropPreviews();
+  for (const id of ['file', 'text', 'send-text', 'clip-send', 'stop', 'open-inbox']) $(id).disabled = true;
   banner(t('stopped'), 'stopped', 'info');
 }
 
@@ -824,6 +985,21 @@ function bindUi() {
       sendText();
     }
   });
+  $('lb-close').addEventListener('click', closeLightbox);
+  $('lb-open').addEventListener('click', () => { if (lbUrl) window.open(lbUrl, '_blank', 'noopener'); });
+  $('lightbox').addEventListener('click', e => { if (e.target === $('lightbox')) closeLightbox(); });
+  $('lb-img').addEventListener('error', () => {
+    if (!$('lightbox').hidden && lbUrl) {
+      closeLightbox();
+      flash(t('previewFail'));
+    }
+  });
+  document.addEventListener('keydown', e => { if (e.key === 'Escape') closeLightbox(); });
+  // a phone back from sleep, another app or a dropped Wi-Fi resyncs at once
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') kickPoll(); });
+  window.addEventListener('pageshow', kickPoll);
+  window.addEventListener('focus', kickPoll);
+  window.addEventListener('online', kickPoll);
   const hasFiles = e => e.dataTransfer && Array.from(e.dataTransfer.types || []).includes('Files');
   document.addEventListener('dragover', e => {
     if (!hasFiles(e)) return;
