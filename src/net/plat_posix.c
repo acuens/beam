@@ -565,6 +565,22 @@ void plat_console_restore(void) {}
 int plat_stdout_tty(void) { return isatty(1); }
 int plat_double_clicked(void) { return 0; }
 
+static int env_set(const char *name)
+{
+    const char *v = getenv(name);
+    return v && *v;
+}
+
+int plat_can_auto_open(void)
+{
+    if (env_set("CI") || env_set("SSH_CONNECTION") || env_set("SSH_TTY")) return 0;
+#if defined(__APPLE__)
+    return plat_stdout_tty();
+#else /* a terminal without a display (a text console, a container) has no browser to show */
+    return plat_stdout_tty() && (env_set("DISPLAY") || env_set("WAYLAND_DISPLAY"));
+#endif
+}
+
 static void reap(void *arg)
 {
     pid_t pid = (pid_t)(intptr_t)arg;

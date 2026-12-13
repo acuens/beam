@@ -29,11 +29,12 @@ the same, in the browser they already have.
 usage: beam [OPTIONS] [FILE ...]
 
 Examples:
-  beam                          start two-way hub (prints QR; opens browser on double-click)
+  beam                          start two-way hub (prints QR; opens the console in the browser)
   beam photo.jpg archive.zip    queue files for the phone to download + stay open for uploads
   beam -o ~/Downloads/inbox     save incoming files into a specific directory
   beam -t "https://..."         pre-load a text/link message for the phone
   beam --open                   explicitly open the desktop console in the default browser
+  beam --no-open                start without opening the browser
   beam -p 8080 --bind 192.168.1.23
   beam --plain                  disable AEAD payload encryption (LAN plaintext stream)
   beam --ascii                  ASCII-only QR in terminal
@@ -53,8 +54,13 @@ start; `--no-encrypt` is the same as `--plain`.
    camera); type or paste texts; download what the computer offers. In the terminal,
    beam logs each transfer with its speed.
 
-**Double-click on Windows** (or `beam --open` anywhere): the console opens in the
-default browser at `http://127.0.0.1:<port>/`. It shows a large QR code, every
+**The console** opens in the default browser at `http://127.0.0.1:<port>/` when beam
+starts at a desktop terminal (Windows Terminal, Command Prompt, PowerShell, MSYS2 and
+Git Bash, the macOS Terminal, a Linux terminal with `DISPLAY` or `WAYLAND_DISPLAY`) or
+from a double-click on Windows. It stays closed when the output goes to a file or a
+pipe, over SSH (`SSH_CONNECTION`, `SSH_TTY`), in CI (`CI`) and with `--no-open`;
+`--open` opens it in every case (of the two, the last one given counts). It shows a
+large QR code, every
 address of the computer (click one to switch the QR code; real Wi-Fi and Ethernet
 come first, VirtualBox, WSL, Docker, VPN and other virtual adapters last), the
 inbox path with an "Open folder" button, files received from the phone with their
@@ -195,6 +201,11 @@ Generated files stay in `build/`; nothing generated is committed.
     (5 chunks) downloads, with equal SHA-256; texts go both ways; the QR codes in the
     terminal and in the console's SVG decode to the phone URL; Ctrl+C and "Stop" wipe
     the keys and delete unfinished files;
+  - on a terminal (a pseudo-terminal; on Windows a pipe named like an MSYS2
+    terminal's) the QR code is drawn in colour, square, with 2 light modules on every
+    side; with a fake browser opener on Linux and macOS, beam opens the console by
+    itself at a terminal, and not with `--no-open`, `CI`, `SSH_CONNECTION`, `SSH_TTY`,
+    a pipe, or (Linux) without `DISPLAY` and `WAYLAND_DISPLAY`;
   - the embedded page: with `Accept-Encoding: gzip` the gzip bytes, without it (or with
     `q=0`) the same files inflated by the server, equal to `web/` byte for byte;
   - `src/net/gunzip.c` (through `test/gunzip_check.c`) against about 1,900 vectors:

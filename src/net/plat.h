@@ -110,9 +110,15 @@ int plat_clip_set(const char *text, size_t len); /* 0 or -1 */
 /* UTF-8 output; *vt = 1 if ANSI colours can be used on stdout. */
 void plat_console_init(int *vt);
 void plat_console_restore(void);
+/* 1 if stdout is a terminal: a tty; on Windows a console or an MSYS2 / Cygwin terminal.
+   0 for a file, a pipe or NUL. */
 int plat_stdout_tty(void);
 /* 1 if started from Windows Explorer (a double-click): the console is ours alone. */
 int plat_double_clicked(void);
+/* 1 if opening the console in the browser unasked suits this start: none of CI,
+   SSH_CONNECTION, SSH_TTY is set, and stdout is a terminal (Windows: or a double-click;
+   Linux and other systems: with DISPLAY or WAYLAND_DISPLAY set). */
+int plat_can_auto_open(void);
 /* Opens a URL in the default browser, without a shell: 0 or -1. */
 int plat_open_url(const char *url);
 /* Shows a directory in the file manager (Windows "explore", macOS open, xdg-open);

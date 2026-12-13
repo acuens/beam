@@ -408,6 +408,16 @@ static void test_qr(void)
         for (p = strstr(svg, "<rect x="); p; p = strstr(p + 1, "<rect x=")) rects++;
         CHECK(rects > 0 && strstr(svg, "viewBox=\"0 0 ") && strstr(svg, "fill=\"#fff\""), "svg shape");
         CHECK(beam_qr_text(&a, 2, BEAM_QR_HALF, txt, sizeof txt) > 0, "half-block text");
+        {   /* the rows are an odd number: the last line holds the last quiet-zone row alone, all
+               light, which a colour terminal gets as white upper halves (print_qr in src/cli.c) */
+            const char *last = txt + strlen(txt) - 1, *s;
+            int lines = 0;
+            for (s = txt; *s; s++) lines += *s == '\n';
+            while (last > txt && last[-1] != '\n') last--;
+            CHECK((a.size + 4) % 2 == 1 && lines == (a.size + 5) / 2 && strspn(last, " ") == (size_t)(a.size + 4) &&
+                      last[a.size + 4] == '\n' && !last[a.size + 5],
+                  "half-block text: last line light only");
+        }
         CHECK(beam_qr_text(&a, 2, BEAM_QR_ASCII, txt, sizeof txt) > 0 && strlen(txt) == (size_t)(a.size + 4) * (2 * (a.size + 4) + 1),
               "ASCII text");
         CHECK(beam_qr_svg(&a, 4, svg, 100) == 0 && beam_qr_text(&a, 2, BEAM_QR_HALF, txt, 100) == 0, "small buffers refused");

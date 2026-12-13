@@ -17,7 +17,6 @@
 #include <bcrypt.h>
 #include <shellapi.h>
 #include <process.h>
-#include <io.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -494,6 +493,33 @@ static UINT old_cp;
 static DWORD old_mode;
 static int mode_set;
 
+/* An MSYS2 or Cygwin terminal (mintty, Git Bash) without a pseudo console hands a program
+   a named pipe such as \msys-1888ae32e00d56aa-pty0-to-master: a terminal all the same,
+   unlike a redirection or an anonymous pipe. */
+static int is_msys_pty(HANDLE h)
+{
+    union {
+        FILE_NAME_INFO info;
+        char b[sizeof(FILE_NAME_INFO) + MAX_PATH * sizeof(WCHAR)];
+    } u;
+    wchar_t name[MAX_PATH + 1];
+    size_t n;
+    if (h == NULL || h == INVALID_HANDLE_VALUE || GetFileType(h) != FILE_TYPE_PIPE ||
+        !GetFileInformationByHandleEx(h, FileNameInfo, &u, sizeof u))
+        return 0;
+    n = u.info.FileNameLength / sizeof(WCHAR);
+    if (n > MAX_PATH) n = MAX_PATH;
+    memcpy(name, u.b + offsetof(FILE_NAME_INFO, FileName), n * sizeof(WCHAR));
+    name[n] = 0;
+    return (wcsstr(name, L"msys-") || wcsstr(name, L"cygwin-")) && wcsstr(name, L"-pty");
+}
+
+static int env_set(const char *name)
+{
+    const char *v = getenv(name);
+    return v && *v;
+}
+
 void plat_console_init(int *vt)
 {
     HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
@@ -507,6 +533,9 @@ void plat_console_init(int *vt)
             *vt = 1;
             mode_set = 1;
         }
+    } else if (is_msys_pty(h)) { /* mintty draws ANSI colours itself */
+        const char *term = getenv("TERM");
+        *vt = !env_set("NO_COLOR") && !(term && !strcmp(term, "dumb"));
     }
 }
 
@@ -516,12 +545,23 @@ void plat_console_restore(void)
     if (old_cp) SetConsoleOutputCP(old_cp);
 }
 
-int plat_stdout_tty(void) { return _isatty(_fileno(stdout)); }
+int plat_stdout_tty(void)
+{
+    HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
+    DWORD m;
+    return GetConsoleMode(h, &m) || is_msys_pty(h);
+}
 
 int plat_double_clicked(void)
 {
     DWORD list[4];
     return GetConsoleProcessList(list, 4) == 1;
+}
+
+int plat_can_auto_open(void)
+{
+    if (env_set("CI") || env_set("SSH_CONNECTION") || env_set("SSH_TTY")) return 0;
+    return plat_double_clicked() || plat_stdout_tty();
 }
 
 int plat_open_url(const char *url)

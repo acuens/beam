@@ -13,7 +13,8 @@
 5. A real beam process on the loopback interface, driven as a phone and as the
    console: refusals (no auth, wrong key, replay, stale clock, host calls from
    elsewhere, forged tags, path traversal), uploads and downloads checked by SHA-256,
-   texts both ways, the QR codes it prints and serves, then stop and cleanup.
+   texts both ways, the QR codes it prints (on a pipe and, in colour, on a terminal)
+   and serves, when it opens the console in the browser by itself, then stop and cleanup.
 """
 import argparse
 import atexit
@@ -187,6 +188,35 @@ def terminal_qr(lines):
     return [row[quiet:quiet + size] for row in m[quiet:quiet + size]]
 
 
+def terminal_qr_vt(lines):
+    """The QR code beam draws on a terminal with ANSI colours: black half blocks on white
+    lines; then, the rows being an odd number, one line of white upper halves on the
+    terminal's own background. The module picture must be square with a quiet zone of
+    2 modules on every side (one more at the bottom was the Round 7 bug)."""
+    white, top, end = "  \x1b[30;107m", "  \x1b[97;49m", "\x1b[0m"
+    body = [i for i, ln in enumerate(lines) if ln.startswith(white) and ln.endswith(end)]
+    last = [i for i, ln in enumerate(lines) if ln.startswith(top) and ln.endswith(end)]
+    rows = [lines[i][len(white):-len(end)] for i in body]
+    tail = lines[last[0]][len(top):-len(end)] if len(last) == 1 else ""
+    width = len(tail)
+    check(width >= 21 + 4 and set(tail) == {"▀"} and body and last[0] == body[-1] + 1 and
+          body == list(range(body[0], body[-1] + 1)) and all(len(r) == width and set(r) <= set(HALF) for r in rows),
+          "terminal QR in colour: half-block lines on white, then one line of white upper halves")
+    m = [[HALF[c][half] for c in r] for r in rows for half in (0, 1)] + [[0] * width]
+    check(len(m) == width, f"terminal QR in colour: {len(m)} module rows for {width} columns")
+
+    def light(rows):
+        n = 0
+        while n < len(rows) and not any(rows[n]):
+            n += 1
+        return n
+
+    cols = [list(c) for c in zip(*m)]
+    sides = (light(m), light(m[::-1]), light(cols), light(cols[::-1]))
+    check(sides == (2, 2, 2, 2), f"terminal QR in colour: quiet zone top, bottom, left, right = {sides}, want 2 each")
+    return [row[2:width - 2] for row in m[2:width - 2]]
+
+
 def svg_matrix(svg):
     import re
     view = re.search(r'viewBox="0 0 (\d+) (\d+)"', svg)
@@ -202,11 +232,39 @@ def svg_matrix(svg):
     return [row[q:w - q] for row in grid[q:w - q]]
 
 
+def msys_pty_pipe():
+    """Windows: a named pipe named as an MSYS2 terminal (mintty without a pseudo console)
+    names the one it gives a program for stdout. (read fd, write fd)"""
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes as wt
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.CreateNamedPipeW.restype = k.CreateFileW.restype = wt.HANDLE
+    k.CreateNamedPipeW.argtypes = [wt.LPCWSTR] + [wt.DWORD] * 6 + [wt.LPVOID]
+    k.CreateFileW.argtypes = [wt.LPCWSTR, wt.DWORD, wt.DWORD, wt.LPVOID, wt.DWORD, wt.DWORD, wt.HANDLE]
+    name = r"\\.\pipe\msys-%s-pty0-to-master" % secrets.token_hex(8)
+    srv = k.CreateNamedPipeW(name, 1, 0, 1, 65536, 65536, 0, None)  # PIPE_ACCESS_INBOUND, bytes
+    cli = k.CreateFileW(name, 0x40000000, 0, None, 3, 0, None)  # GENERIC_WRITE, OPEN_EXISTING
+    bad = ctypes.c_void_p(-1).value
+    check(srv not in (None, bad) and cli not in (None, bad), f"named pipe {name} (error {ctypes.get_last_error()})")
+    return msvcrt.open_osfhandle(srv, os.O_RDONLY), msvcrt.open_osfhandle(cli, os.O_WRONLY)
+
+
 class Beam:
-    def __init__(self, exe, args, cwd):
+    def __init__(self, exe, args, cwd, env=None, term=None):
+        """term: None for a pipe on stdout; "pty" a POSIX pseudo-terminal; "msys" on Windows
+        a named pipe named like an MSYS2 terminal's."""
         flags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
-        self.p = subprocess.Popen([exe] + args, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                  stdin=subprocess.DEVNULL, creationflags=flags)
+        reader, out = None, subprocess.PIPE
+        if term == "pty":
+            reader, out = os.openpty()
+        elif term == "msys":
+            reader, out = msys_pty_pipe()
+        self.p = subprocess.Popen([exe] + args, cwd=cwd, stdout=out, stderr=subprocess.STDOUT,
+                                  stdin=subprocess.DEVNULL, creationflags=flags, env=env)
+        if reader is not None:
+            os.close(out)  # the child has its own copy: end of file when it exits
+        self.out = open(reader, "rb") if reader is not None else self.p.stdout
         atexit.register(lambda: self.p.poll() is None and self.p.kill())  # never leave a server behind
         self.lines = []
         self.q = queue.Queue()
@@ -227,8 +285,11 @@ class Beam:
         self.port = int(console.split(":")[2].split("/")[0])
 
     def _read(self):
-        for raw in self.p.stdout:
-            self.q.put(raw.decode("utf-8", errors="replace").rstrip("\r\n"))
+        try:
+            for raw in self.out:
+                self.q.put(raw.decode("utf-8", errors="replace").rstrip("\r\n"))
+        except OSError:  # EIO: the pseudo-terminal is gone
+            pass
 
     def drain(self):
         while True:
@@ -749,6 +810,74 @@ def check_assets(port, wasm):
           "without it or with q=0 inflated by the C gunzip; SHA-256 equal to the files either way; Vary on both")
 
 
+def check_terminals(exe, tmp):
+    """--help and --no-open; the colour QR code on a terminal (a POSIX pseudo-terminal, or on
+    Windows a pipe named like an MSYS2 terminal's); and, where a fake opener can stand in for
+    the browser (Linux xdg-open, macOS open, found on PATH), when beam opens it unasked."""
+    r = subprocess.run([exe, "--help"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=10)
+    text = r.stdout.decode()
+    check(r.returncode == 0 and "--no-open" in text and "--open" in text, "--help lists --open and --no-open")
+    inbox = os.path.join(tmp, "inbox-term")
+    os.mkdir(inbox)
+    quiet_about_browser = ("--open ignored", "could not open a browser")
+
+    def stop(b):
+        Client(b.port, b.K, H=b.H).req("POST", "/api/host/stop")
+        code, log = b.wait()
+        check(code == 0 and not any(s in log for s in quiet_about_browser), f"stopped, exit 0, nothing about a browser\n{log}")
+        return log
+
+    stop(Beam(exe, ["--bind", "127.0.0.1", "--no-open", "-o", inbox], tmp))
+    clean = {k: v for k, v in os.environ.items()
+             if k not in ("CI", "SSH_CONNECTION", "SSH_TTY", "DISPLAY", "WAYLAND_DISPLAY", "NO_COLOR")}
+    term = "msys" if os.name == "nt" else "pty" if hasattr(os, "openpty") else None
+    if not term:
+        print("e2e: --help, --no-open (no pseudo-terminal here for the colour QR code)")
+        return
+    b = Beam(exe, ["--bind", "127.0.0.1", "--no-open", "-o", inbox], tmp, env=dict(clean, TERM="xterm-256color"), term=term)
+    check(qr_decode.decode(terminal_qr_vt(b.lines)).decode() == b.phone_url, "terminal QR in colour decodes to the phone URL")
+    stop(b)
+    if os.name == "nt":
+        print("e2e: --help, --no-open; on an MSYS2 terminal pipe: colours, square QR code with 2 light modules on every side")
+        return
+
+    bindir = os.path.join(tmp, "fake-opener")
+    os.mkdir(bindir)
+    opened = os.path.join(tmp, "opened.txt")
+    opener = os.path.join(bindir, "open" if sys.platform == "darwin" else "xdg-open")
+    with open(opener, "w") as f:
+        f.write('#!/bin/sh\nprintf "%s\\n" "$1" >> "$BEAM_E2E_OPENED"\n')
+    os.chmod(opener, 0o755)
+    base = dict(clean, PATH=bindir + os.pathsep + os.environ.get("PATH", ""), TERM="xterm", BEAM_E2E_OPENED=opened)
+    desk = dict(base, DISPLAY=":0")  # macOS looks at no display variable
+    cases = [("a terminal", "pty", desk, [], True),
+             ("a terminal, --no-open", "pty", desk, ["--no-open"], False),
+             ("a terminal, --open --no-open", "pty", desk, ["--open", "--no-open"], False),
+             ("a terminal, --no-open --open", "pty", desk, ["--no-open", "--open"], True),
+             ("a terminal, CI", "pty", dict(desk, CI="true"), [], False),
+             ("a terminal, SSH_CONNECTION", "pty", dict(desk, SSH_CONNECTION="192.0.2.1 50000 192.0.2.2 22"), [], False),
+             ("a terminal, SSH_TTY", "pty", dict(desk, SSH_TTY="/dev/pts/9"), [], False),
+             ("a pipe", None, desk, [], False),
+             ("a pipe, --open", None, desk, ["--open"], True)]
+    if sys.platform != "darwin":
+        cases += [("a terminal, no DISPLAY nor WAYLAND_DISPLAY", "pty", base, [], False),
+                  ("a terminal, WAYLAND_DISPLAY", "pty", dict(base, WAYLAND_DISPLAY="wayland-0"), [], True)]
+    for name, term, env, extra, want in cases:
+        if os.path.exists(opened):
+            os.remove(opened)
+        b = Beam(exe, ["--bind", "127.0.0.1", "-o", inbox] + extra, tmp, env=env, term=term)
+        deadline = time.time() + (10 if want else 1)  # beam decides right after printing the console URL
+        got = ""
+        while time.time() < deadline and not got.endswith("\n"):
+            time.sleep(0.05)
+            got = open(opened).read() if os.path.exists(opened) else ""
+        stop(b)
+        check(got.split() == ([b.console_url] if want else []),
+              f"{name}: the browser opens by itself: {'yes' if want else 'no'} (opener called with {got.split()})")
+    print(f"e2e: --help, --no-open; on a pseudo-terminal: colours, square QR code with 2 light modules on every side; "
+          f"browser opened unasked in {len(cases)} situations as specified (fake opener)")
+
+
 def check_server(exe, big_mib, wasm_path=None):
     tmp = tempfile.mkdtemp(prefix="beam-e2e-")
     inbox = os.path.join(tmp, "inbox")
@@ -989,6 +1118,7 @@ def check_server(exe, big_mib, wasm_path=None):
           f"link; console drop; texts both ways; terminal and SVG QR codes decode{big_note}{mem_note}")
 
     check_out_sync(exe, tmp)
+    check_terminals(exe, tmp)
 
     # ---- Ctrl+C (SIGINT / CTRL_BREAK): .part deleted, clean exit
     b2 = Beam(exe, ["--bind", "127.0.0.1", "-o", inbox], tmp)

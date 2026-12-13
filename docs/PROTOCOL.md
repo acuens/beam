@@ -25,7 +25,9 @@ console:  http://127.0.0.1:<port>/#k=<base64url(K)>&host=<base64url(H)>
 ```
 
 base64url is RFC 4648 section 5 without padding. The phone URL is shown as a QR
-code; the console URL is printed in the terminal and opened by `--open`.
+code; the console URL is printed in the terminal and opened in the default browser
+when beam starts at a desktop terminal or from a double-click (always with `--open`,
+never with `--no-open`, over SSH, in CI or with the output redirected).
 
 Four keys are derived with HKDF-SHA256 (RFC 5869). `K` is 32 uniformly random bytes,
 so it is used directly as the pseudorandom key of HKDF-Expand:

@@ -24,11 +24,12 @@
 usage: beam [OPTIONS] [FILE ...]
 
 Examples:
-  beam                          start two-way hub (prints QR; opens browser on double-click)
+  beam                          start two-way hub (prints QR; opens the console in the browser)
   beam photo.jpg archive.zip    queue files for the phone to download + stay open for uploads
   beam -o ~/Downloads/inbox     save incoming files into a specific directory
   beam -t "https://..."         pre-load a text/link message for the phone
   beam --open                   explicitly open the desktop console in the default browser
+  beam --no-open                start without opening the browser
   beam -p 8080 --bind 192.168.1.23
   beam --plain                  disable AEAD payload encryption (LAN plaintext stream)
   beam --ascii                  ASCII-only QR in terminal
@@ -46,8 +47,11 @@ Examples:
    或「拍照」把文件发给电脑；输入或粘贴文字；下载电脑这边放出来的文件。终端里会逐条记录
    每次传输和速度。
 
-**在 Windows 上双击运行**（或在任何系统上 `beam --open`）：会用默认浏览器打开本机控制台
-`http://127.0.0.1:<端口>/`。控制台上有大号二维码；本机所有局域网地址（点一下就切换二维码；
+**控制台**：在桌面终端里启动（Windows Terminal、命令提示符、PowerShell、MSYS2 和 Git Bash、
+macOS 终端、设置了 `DISPLAY` 或 `WAYLAND_DISPLAY` 的 Linux 终端），或在 Windows 上双击运行时，
+beam 会用默认浏览器打开本机控制台 `http://127.0.0.1:<端口>/`。输出写到文件或管道、通过 SSH
+登录（`SSH_CONNECTION`、`SSH_TTY`）、在 CI 里（`CI`）或加了 `--no-open` 时不打开；`--open`
+则无论如何都打开（两个都给时以后一个为准）。控制台上有大号二维码；本机所有局域网地址（点一下就切换二维码；
 真实的 Wi-Fi 和有线网卡排在前面，VirtualBox、WSL、Docker、VPN 等虚拟网卡排在后面）；收件
 目录及「打开文件夹」按钮；从手机收到的文件及其 SHA-256（图片带缩略图；图片、视频、音频、PDF
 和纯文本可直接在页面里查看；每个文件都有「打开位置」，在资源管理器或访达里选中它）；文字消息流，带「读取电脑剪贴板发给手机」和「写入电脑
@@ -164,6 +168,10 @@ chmod +x beam-v1.0.0-linux-x86_64 && ./beam-v1.0.0-linux-x86_64 --selftest
     带 `../` 的文件名落在收件目录里；同名文件自动编号；空文件、UTF-8 文件名和 3.5 MiB 文件
     （4 块）上传、4.5 MiB 文件（5 块）下载，SHA-256 一致；文字双向往返；终端里和控制台 SVG
     里的二维码都能解出手机地址；Ctrl+C 和「停止」都会抹除密钥、删除未完成的文件；
+  - 在终端里（伪终端；Windows 上用按 MSYS2 终端规则命名的管道）二维码彩色输出、正方形、四边
+    各 2 格静区；Linux 和 macOS 上用假的浏览器启动程序检查：在终端里会自动打开控制台，加
+    `--no-open`、设置了 `CI`、`SSH_CONNECTION`、`SSH_TTY`、输出到管道，或（Linux）既没有
+    `DISPLAY` 也没有 `WAYLAND_DISPLAY` 时都不打开；
   - 内嵌网页：带 `Accept-Encoding: gzip` 时收到 gzip 数据，不带（或 `q=0`）时收到服务端解压的原文，
     两种情况都与 `web/` 里的文件逐字节相同；
   - `src/net/gunzip.c`（经 `test/gunzip_check.c`）跑约 1,900 条向量：zlib 多个压缩级别与全部策略、

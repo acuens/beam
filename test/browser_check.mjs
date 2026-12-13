@@ -109,7 +109,7 @@ writeFileSync(files.wav, wav());
 writeFileSync(files.bin, randomBytes(4096));
 
 // ---- beam
-const beam = spawn(resolve(beamPath), ['--bind', '127.0.0.1', '-o', inbox, '-t', '来自电脑的预置消息 ✓', files.queued],
+const beam = spawn(resolve(beamPath), ['--bind', '127.0.0.1', '--no-open', '-o', inbox, '-t', '来自电脑的预置消息 ✓', files.queued],
   { cwd: tmp, stdio: ['ignore', 'pipe', 'pipe'] });
 procs.push(beam);
 let beamOut = '';

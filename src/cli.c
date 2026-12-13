@@ -20,11 +20,12 @@ static const char USAGE[] =
     "names and texts are end-to-end encrypted (ChaCha20-Poly1305) unless --plain.\n"
     "\n"
     "Examples:\n"
-    "  beam                          start two-way hub (prints QR; opens browser on double-click)\n"
+    "  beam                          start two-way hub (prints QR; opens the console in the browser)\n"
     "  beam photo.jpg archive.zip    queue files for the phone to download + stay open for uploads\n"
     "  beam -o ~/Downloads/inbox     save incoming files into a specific directory\n"
     "  beam -t \"https://...\"         pre-load a text/link message for the phone\n"
     "  beam --open                   explicitly open the desktop console in the default browser\n"
+    "  beam --no-open                start without opening the browser\n"
     "  beam -p 8080 --bind 192.168.1.23\n"
     "  beam --plain                  disable AEAD payload encryption (LAN plaintext stream)\n"
     "  beam --ascii                  ASCII-only QR in terminal\n"
@@ -37,7 +38,10 @@ static const char USAGE[] =
     "  -c, --clip        send this computer's clipboard text to the phone at start\n"
     "  -p, --port PORT   listen on PORT (default: a free port)\n"
     "      --bind IP     listen on this address only (default: every address)\n"
-    "      --open        open the console in the default browser\n"
+    "      --open        open the console in the default browser, whatever the case\n"
+    "      --no-open     do not open it (default: open it when started from a desktop\n"
+    "                    terminal or a double-click; not over SSH, in CI or redirected;\n"
+    "                    of --open and --no-open, the last one counts)\n"
     "      --plain       no payload encryption (requests are still authenticated)\n"
     "      --ascii       draw the QR code with ASCII characters only\n"
     "      --selftest    run the known-answer tests and exit\n"
@@ -64,12 +68,14 @@ static int usage_error(const char *msg, const char *arg)
     return 2;
 }
 
+#define QR_QUIET 2 /* light modules around the code in the terminal */
+
 static void print_qr(const char *url, int ascii, int vt)
 {
     beam_qr qr;
     char *txt = (char *)malloc(65536), *line, *nl;
     if (!txt || beam_qr_encode((const uint8_t *)url, strlen(url), &qr) ||
-        !beam_qr_text(&qr, 2, ascii ? BEAM_QR_ASCII : BEAM_QR_HALF, txt, 65536)) {
+        !beam_qr_text(&qr, QR_QUIET, ascii ? BEAM_QR_ASCII : BEAM_QR_HALF, txt, 65536)) {
         free(txt);
         printf("  (the URL is too long for a QR code)\n");
         return;
@@ -79,8 +85,18 @@ static void print_qr(const char *url, int ascii, int vt)
         nl = strchr(line, '\n');
         if (!nl) break;
         *nl = 0;
-        if (vt) printf("  \x1b[30;107m%s\x1b[0m\n", line);
-        else printf("  %s\n", line);
+        if (!vt) printf("  %s\n", line);
+        else if (!ascii && !nl[1] && (qr.size + 2 * QR_QUIET) % 2 == 1 &&
+                 strlen(line) == (size_t)(qr.size + 2 * QR_QUIET) && strspn(line, " ") == strlen(line)) {
+            /* Half blocks draw two rows a line and the rows are an odd number, so the last line
+               holds the last quiet-zone row alone. Its upper halves are drawn white and its lower
+               halves keep the terminal's background: the quiet zone is QR_QUIET modules on every
+               side, not one more at the bottom. */
+            int x;
+            fputs("  \x1b[97;49m", stdout);
+            for (x = 0; x < qr.size + 2 * QR_QUIET; x++) fputs("\xe2\x96\x80", stdout);
+            fputs("\x1b[0m\n", stdout);
+        } else printf("  \x1b[30;107m%s\x1b[0m\n", line);
     }
     beam_memzero(txt, 65536);
     beam_memzero(&qr, sizeof qr);
@@ -91,7 +107,7 @@ int main(int argc, char **argv)
 {
     beam_opts o;
     const char *files[256], *texts[64], *inbox = NULL;
-    int nfiles = 0, ntexts = 0, open = 0, ascii = 0, clip = 0, i, vt = 0;
+    int nfiles = 0, ntexts = 0, open = -1 /* -1: decided below */, auto_open, ascii = 0, clip = 0, i, vt = 0;
     char err[400], url[200], console[240], default_inbox[1400];
     memset(&o, 0, sizeof o);
     plat_args_utf8(&argc, &argv);
@@ -135,6 +151,7 @@ int main(int argc, char **argv)
             o.bind_ip = b[0] << 24 | b[1] << 16 | b[2] << 8 | b[3];
         } else if (!strcmp(a, "-c") || !strcmp(a, "--clip")) clip = 1;
         else if (!strcmp(a, "--open")) open = 1;
+        else if (!strcmp(a, "--no-open")) open = 0;
         else if (!strcmp(a, "--plain") || !strcmp(a, "--no-encrypt")) o.plain = 1;
         else if (!strcmp(a, "--ascii")) ascii = 1;
         else if (!strcmp(a, "--")) {
@@ -150,8 +167,11 @@ int main(int argc, char **argv)
     /* Started by a double-click in Explorer: open the console, and save into
        Downloads\beam (or beam-inbox next to the program) rather than wherever. */
     double_clicked = plat_double_clicked();
+    /* Neither --open nor --no-open: open the console when beam runs at a desktop terminal or
+       from a double-click, not over SSH, in CI or with its output redirected. */
+    auto_open = open < 0;
+    if (auto_open) open = double_clicked || plat_can_auto_open();
     if (double_clicked) {
-        open = 1;
         if (!inbox) {
             char dl[1300];
             if (!plat_downloads_dir(dl, sizeof dl) && plat_is_dir(dl))
@@ -226,8 +246,9 @@ int main(int argc, char **argv)
 
     plat_on_stop(stop_now);
     if (open) {
-        if (!console[0]) fprintf(stderr, "beam: the console is not reachable on 127.0.0.1 (--open ignored)\n");
-        else if (plat_open_url(console)) fprintf(stderr, "beam: could not open a browser; open the console URL above\n");
+        if (!console[0]) {
+            if (!auto_open) fprintf(stderr, "beam: the console is not reachable on 127.0.0.1 (--open ignored)\n");
+        } else if (plat_open_url(console)) fprintf(stderr, "beam: could not open a browser; open the console URL above\n");
     }
     beam_memzero(url, sizeof url);
     beam_memzero(console, sizeof console);
