@@ -107,9 +107,15 @@ def audit_web(d):
     m = re.search(r'<meta http-equiv="Content-Security-Policy" content="([^"]*)">', html)
     check(m is not None and m.group(1) == CSP, "index.html: the CSP is exactly the required policy")
     # the HTTP header sent by the server is the same policy
-    server_c = open(os.path.join(os.path.dirname(os.path.abspath(d)), "src", "net", "server.c"), encoding="utf-8").read()
+    root = os.path.dirname(os.path.abspath(d))
+    server_c = open(os.path.join(root, "src", "net", "server.c"), encoding="utf-8").read()
     sm = re.search(r"static const char CSP\[\] = ((?:\s*\"[^\"]*\")+);", server_c)
     check(sm is not None and "".join(re.findall(r"\"([^\"]*)\"", sm.group(1))) == CSP, "server.c: the CSP header equals the page's")
+    # the program's own version is the newest entry of the change log
+    vm = re.search(r'^#define BEAM_VERSION "(\d+\.\d+\.\d+)"', open(os.path.join(root, "src", "net", "server.h"), encoding="utf-8").read(), re.M)
+    newest = re.search(r"^## v(\S+)$", open(os.path.join(root, "CHANGELOG.md"), encoding="utf-8").read(), re.M)
+    check(vm and newest and vm.group(1) == newest.group(1),
+          f"BEAM_VERSION in server.h is the first version in CHANGELOG.md: {vm and vm.group(1)} / {newest and newest.group(1)}")
     # phones: the system photo picker, any file, the camera
     for want in ('id="file-media" accept="image/*,video/*" multiple', 'id="file-any" multiple',
                  'id="file-cam" accept="image/*" capture="environment"'):

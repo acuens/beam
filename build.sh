@@ -18,7 +18,7 @@
 #   JS        JavaScript runtime for the WASM checks. Default: bun, then node
 #   REQUIRE_JS=1  fail when no JavaScript runtime is found
 #   CHROME    Chrome or Chromium for `browser`. Default: the usual install paths
-#   VERSION   version string of the CLI. Default: dev
+#   VERSION   version string of the CLI. Default: BEAM_VERSION in src/net/server.h
 #   BIG_MIB   also download a file of this many MiB in the e2e test (memory check). Default: 0
 #   AUDIT_IDENTITY=0  audit privacy without checking commit authors
 #   SANITIZE=1  test only, Linux and macOS: the unit tests and the program built with
@@ -27,7 +27,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-VERSION=${VERSION:-dev}
+VERSION=${VERSION:-}
 WASM_MAX=14336     # bytes
 CLI_MAX=204800     # bytes (200 KB)
 MACOS_MIN=12.0     # oldest macOS the CLI runs on, whatever SDK builds it
@@ -101,7 +101,8 @@ build_wasm() {
 build_cli() {
     # -fno-unroll-loops: GCC's own -O2 choice; Clang unrolls at -O2, and its program came out
     # about 15 KB larger for nothing a LAN transfer notices (200 KB on Windows, CLI_MAX 204800)
-    local cc flags=(-std=c99 -O2 -fno-unroll-loops -Wall -Wextra -Werror "-DBEAM_VERSION=\"$VERSION\"" -Ibuild) libs=()
+    local cc flags=(-std=c99 -O2 -fno-unroll-loops -Wall -Wextra -Werror -Ibuild) libs=()
+    [ -z "$VERSION" ] || flags+=("-DBEAM_VERSION=\"$VERSION\"")
     mkdir -p build
     if [ ! -f build/beam_crypto.wasm ]; then build_wasm; else pack_web; fi
     case $OS in

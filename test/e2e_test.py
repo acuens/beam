@@ -18,7 +18,9 @@
    texts and received files deleted (msg_ids, console only, busy, changed, links and
    folders untouched), files and the whole inbox deleted on disk while it runs (the list
    follows within 2 s, the inbox made again, a regular file in its place untouched, an
-   upload cut short), --sanitized for builds with ASan, UBSan and LSan.
+   upload cut short); no text ever in the terminal, whatever happens to it (canaries, on
+   a pipe and on a terminal, with and without --plain); --sanitized for builds with ASan,
+   UBSan and LSan.
 """
 import argparse
 import atexit
@@ -29,6 +31,7 @@ import json
 import os
 import queue
 import random
+import re
 import secrets
 import shutil
 import signal
@@ -223,7 +226,6 @@ def terminal_qr_vt(lines):
 
 
 def svg_matrix(svg):
-    import re
     view = re.search(r'viewBox="0 0 (\d+) (\d+)"', svg)
     w = int(view.group(1))
     grid = [[0] * w for _ in range(w)]
@@ -271,6 +273,7 @@ class Beam:
             os.close(out)  # the child has its own copy: end of file when it exits
         self.out = open(reader, "rb") if reader is not None else self.p.stdout
         atexit.register(lambda: self.p.poll() is None and self.p.kill())  # never leave a server behind
+        self.raw = bytearray()  # everything beam wrote to stdout and stderr, byte for byte
         self.lines = []
         self.q = queue.Queue()
         threading.Thread(target=self._read, daemon=True).start()
@@ -292,6 +295,7 @@ class Beam:
     def _read(self):
         try:
             for raw in self.out:
+                self.raw += raw
                 self.q.put(raw.decode("utf-8", errors="replace").rstrip("\r\n"))
         except OSError:  # EIO: the pseudo-terminal is gone
             pass
@@ -691,11 +695,124 @@ def check_msg_delete(exe, tmp):
           f"the next message gets id {d} > {c}; a client at m={c} receives it")
     host.req("POST", "/api/host/stop")
     code, log = b.wait()
-    check(code == 0 and f"text #{pc} deleted from the phone" in log and f"text #{a} deleted from the console" in log,
+    check(code == 0 and f"text #{pc} deleted from phone" in log and f"text #{a} deleted from console" in log,
           "exit 0, a log line for each deletion")
     print(f"e2e: message deletion: either side deletes any message (200), again 404 gone, ids 0 / abc / -1 / 1x / "
           f"too large 400 bad, 401 without or with a wrong key; msg_ids follows, the waiting long poll answered in "
           f"{secs:.2f} s; ids keep growing after the last one is deleted ({c} -> {d})")
+
+
+def fake_clipboard(bindir, holds):
+    """POSIX: a folder for the front of PATH with a clipboard (xclip; pbpaste and pbcopy on
+    macOS) that gives `holds` and takes anything. The environment for it, and the file it fills."""
+    os.mkdir(bindir)
+    held, taken = os.path.join(bindir, "held"), os.path.join(bindir, "taken")
+    with open(held, "wb") as f:
+        f.write(holds)
+    if sys.platform == "darwin":
+        tools = {"pbpaste": 'cat "$BEAM_E2E_CLIP/held"', "pbcopy": 'cat > "$BEAM_E2E_CLIP/taken"'}
+    else:
+        tools = {"xclip": 'case "$*" in *-o*) cat "$BEAM_E2E_CLIP/held" ;; *) cat > "$BEAM_E2E_CLIP/taken" ;; esac'}
+    for name, body in tools.items():
+        with open(os.path.join(bindir, name), "w") as f:
+            f.write("#!/bin/sh\n" + body + "\n")
+        os.chmod(os.path.join(bindir, name), 0o755)
+    env = {k: v for k, v in os.environ.items() if k != "WAYLAND_DISPLAY"}
+    env.update(PATH=bindir + os.pathsep + os.environ.get("PATH", ""), DISPLAY=":0", BEAM_E2E_CLIP=bindir)
+    return env, taken
+
+
+# Texts that must never reach the terminal, and pieces of them for one shown cut short.
+CANARY = "BEAM_SECRET_CANARY_99417"
+CANARY_ZH = "金丝雀密码🐤九九四一七"
+CANARY_PIECES = [CANARY, CANARY_ZH, "SECRET_CANARY", "CANARY_99417", "金丝雀", "密码", "🐤", "九九四一七"]
+
+
+def check_no_canary(out, what):
+    for piece in CANARY_PIECES:
+        for enc in ("utf-8", "utf-16-le", "gb18030"):
+            check(out.count(piece.encode(enc)) == 0, f"{what}: {piece!a} ({enc}) never in stdout or stderr")
+
+
+def check_text_privacy(exe, tmp):
+    """The terminal (stdout and stderr, every byte) never holds any of a text, sent from either
+    side, refused, deleted, preloaded or from the clipboard: a line with its number, its side
+    and its size in bytes instead. The API still gives the text, until it is deleted."""
+    term = "msys" if os.name == "nt" else "pty" if hasattr(os, "openpty") else None
+    total = 0
+    for name, extra, on in (("aead", [], None), ("plain", ["--plain"], term)):
+        inbox = os.path.join(tmp, "inbox-canary-" + name)
+        os.mkdir(inbox)
+        env, taken = None, None
+        args = ["--bind", "127.0.0.1", "--no-open", "-o", inbox, "-t", f"{CANARY} preloaded {CANARY_ZH}"] + extra
+        if os.name != "nt":  # Windows has one real clipboard, the user's: left alone
+            env, taken = fake_clipboard(os.path.join(tmp, "clip-" + name), f"{CANARY_ZH} {CANARY} copied".encode())
+            args.append("--clip")
+        b = Beam(exe, args, tmp, env=env, term=on)
+        phone, host = Client(b.port, b.K), Client(b.port, b.K, H=b.H)
+        sent = {m["id"]: m["text"] for m in host.state()["msgs"]}
+        check(len(sent) == (1 if os.name == "nt" else 2) and all(CANARY in t and CANARY_ZH in t for t in sent.values()),
+              f"--text and --clip give the phone their texts: {sent}")
+        want = []  # the lines about texts, in order
+        long = (CANARY + " " + CANARY_ZH + "\r\n\t") * 40  # past 300 bytes, several lines
+        for text in (CANARY, CANARY_ZH, f"密码 {CANARY}\n{CANARY_ZH} \"end\"", long, "7"):
+            for who, cl in (("phone", phone), ("console", host)):
+                n = send_text(cl, text)
+                sent[n] = text
+                want.append(f"text #{n} from {who} ({len(text.encode())} bytes)")
+        if env:
+            st, _, body = host.req("POST", "/api/host/clip/send")
+            check(st == 200, "the clipboard sent from the console")
+            n = json.loads(body)["id"]
+            sent[n] = f"{CANARY_ZH} {CANARY} copied"
+            want.append(f"text #{n} from console ({len(sent[n].encode())} bytes)")
+            check(host.req("POST", f"/api/host/clip/set/{n}")[0] == 200 and open(taken, "rb").read() == sent[n].encode(),
+                  "a text goes to the clipboard, whole")
+        # refused: nothing added, no line about a text
+        secret = f"{CANARY} {CANARY_ZH}".encode()
+        for what, st in (
+                ("not UTF-8", phone.req("POST", "/api/msg", phone.seal(R.KIND_TEXT, secret + b"\xff"))[0]),
+                ("empty", phone.req("POST", "/api/msg", phone.seal(R.KIND_TEXT, b""))[0]),
+                ("over 1 MiB", phone.req("POST", "/api/msg", secret * (1048576 // len(secret) + 2))[0]),  # refused by its length
+                ("unauthenticated", phone.raw("POST", "/api/msg", secret)[0]),
+                ("with another key", Client(b.port, b.K, key_override=os.urandom(32)).req("POST", "/api/msg", secret)[0]),
+                ("to no such call", phone.req("POST", "/api/msg/" + CANARY, secret)[0]),
+                ("deleting by its text", phone.req("POST", f"/api/msg/{CANARY}/del", secret)[0])):
+            check(400 <= st < 500, f"a text {what}: refused ({st})")
+        if name == "aead":
+            check(phone.req("POST", "/api/msg", secret)[0] == 400, "a text that is not sealed: 400")
+        for who, cl in (("phone", phone), ("console", host)):
+            check({m["id"]: m["text"] for m in cl.state()["msgs"]} == sent, f"{name}: the {who} still reads every text in full")
+        for i, n in enumerate(sorted(sent)):
+            who, cl = (("phone", phone), ("console", host))[i % 2]
+            check(cl.req("POST", f"/api/msg/{n}/del")[0] == 200, f"text #{n} deleted from the {who}")
+            want.append(f"text #{n} deleted from {who}")
+        for cl in (phone, host):
+            s = cl.state()
+            check(s["msgs"] == [] and s["msg_ids"] == [] and CANARY not in json.dumps(s, ensure_ascii=False), "deleted: gone from the state")
+        host.req("POST", "/api/host/stop")
+        code, log = b.wait()
+        out = bytes(b.raw)
+        check(code == 0 and b"stopped: keys and messages wiped" in out, f"{name}: the output is complete, exit {code}")
+        check_no_canary(out, name)
+        # exactly these lines about texts, each a time, a number, a side and a size: nothing else
+        got = [m.group(1) for m in re.finditer(r"^\d\d:\d\d:\d\d  (text.*)$", log, re.M)]
+        check(got == want, f"{name}: the lines about texts\n  got  {got}\n  want {want}")
+        total += len(want)
+    # texts on a command line that beam refuses: the message names the option, never the text
+    refused = [["--text=" + CANARY], ["--text" + CANARY_ZH], ["-t" + CANARY], ["-t=" + CANARY_ZH], ["--clip=" + CANARY],
+               ["--message=" + CANARY], ["-t", CANARY, "-p", "0"], ["-t", CANARY_ZH, "-t", ""]]
+    if os.name != "nt":
+        refused.append(["-t", CANARY.encode() + b"\xff"])
+    for args in refused:
+        r = subprocess.run([exe, "--no-open", "--bind", "127.0.0.1"] + args, cwd=tmp, stdin=subprocess.DEVNULL,
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=20)
+        check(r.returncode in (1, 2) and r.stdout.startswith(b"beam: "), f"beam {args[0][:3]}...: refused with a message")
+        check_no_canary(r.stdout, f"beam {args[0][:3]}... refused")
+    print(f"e2e: no text in the terminal: ASCII, Chinese and emoji canaries from the phone and the console, --text"
+          f"{', --clip and the clipboard' if os.name != 'nt' else ''}, refused, deleted, on a pipe and on a terminal with --plain: "
+          f"0 times in all of stdout and stderr; {total} lines with number, side and bytes; {len(refused)} refused command lines "
+          f"name no text; the API reads every text in full until it is deleted")
 
 
 def check_in_delete(exe, tmp):
@@ -912,7 +1029,6 @@ def check_inbox_gone(exe, tmp):
     code, log = b.wait()
     check(code == 0 and "the inbox folder was gone: created again" in log and "the inbox folder itself is gone" in log and
           "recv  refused: the inbox" in log, "exit 0; log lines for the inbox gone, made again, and refused")
-    import re
     seen = [int(n) for n in re.findall(r"(\d+) received file\(s\) no longer in the inbox", log)]
     check(seen and max(seen) >= 2 and len(seen) <= 6, f"one log line per change seen, not one per file: {seen}")
     print(f"e2e: inbox changes on disk: a file deleted by hand left the list in {one:.2f} s; a preview right after "
@@ -1445,6 +1561,7 @@ def check_server(exe, big_mib, wasm_path=None):
 
     check_out_sync(exe, tmp)
     check_msg_delete(exe, tmp)
+    check_text_privacy(exe, tmp)
     check_in_delete(exe, tmp)
     check_inbox_gone(exe, tmp)
     check_terminals(exe, tmp)

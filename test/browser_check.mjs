@@ -6,6 +6,8 @@
 //
 //   node test/browser_check.mjs build/beam CHROME [SCREENSHOT_DIR]
 //   bun test/browser_check.mjs build/beam.exe "C:/Program Files/Google/Chrome/Application/chrome.exe"
+//
+// Runs in Bun and in Node.js 22 or newer (the built-in WebSocket).
 import { spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, existsSync, rmSync } from 'node:fs';
@@ -123,7 +125,10 @@ const k = consoleUrl.match(/#k=([^&]+)/)[1];
 const phoneUrl = `http://beam.test:${port}/#k=${k}`;
 
 // ---- Chrome
-const chrome = spawn(chromePath, ['--headless=new', '--remote-debugging-port=0', `--user-data-dir=${profile}`,
+// The tab not in front keeps its priority: Chrome gives its renderer the idle priority class,
+// and on a busy computer the page then stood still for seconds.
+const chrome = spawn(chromePath, ['--headless=new', '--disable-renderer-backgrounding',
+  '--disable-background-timer-throttling', '--disable-backgrounding-occluded-windows', '--remote-debugging-port=0', `--user-data-dir=${profile}`,
   '--no-first-run', '--no-default-browser-check', '--disable-extensions', '--disable-background-networking',
   '--disable-component-update', '--disable-sync', '--metrics-recording-only', '--no-pings',
   `--host-resolver-rules=MAP beam.test 127.0.0.1`, 'about:blank'], { stdio: ['ignore', 'ignore', 'pipe'] });
@@ -136,7 +141,7 @@ check(wsUrl, 'Chrome DevTools endpoint');
 
 const ws = new WebSocket(wsUrl);
 await new Promise((res, rej) => { ws.onopen = res; ws.onerror = rej; });
-let nextId = 0;
+let nextId = 0, closing = false;
 const pending = new Map(), listeners = [];
 ws.onmessage = e => {
   const m = JSON.parse(e.data);
@@ -145,6 +150,10 @@ ws.onmessage = e => {
     pending.delete(m.id);
     if (m.error) rej(new Error(m.error.message)); else res(m.result);
   } else for (const l of listeners) l(m);
+};
+// Without the connection every call still waiting, and every later one, would wait forever.
+ws.onclose = e => {
+  if (!closing) fail(`the DevTools connection closed (code ${e.code}${e.reason ? ', ' + e.reason : ''}) with ${pending.size} call(s) waiting`);
 };
 const send = (method, params = {}, sessionId) => new Promise((res, rej) => {
   const id = ++nextId;
@@ -173,7 +182,10 @@ async function newPage(name) {
     }
     if (m.method === 'Network.loadingFailed' && !q.canceled) p.failed.push(`${q.errorText} ${q.type}`);
   });
-  for (const d of ['Runtime.enable', 'Log.enable', 'Network.enable', 'Page.enable']) await p.send(d);
+  // maxPostDataSize: no request bodies in the events. A 1 MiB chunk of an upload made one so
+  // large that the WebSocket of Node.js 24 closed the connection (1006).
+  for (const [d, params] of [['Runtime.enable'], ['Log.enable'], ['Network.enable', { maxPostDataSize: 64 }], ['Page.enable']])
+    await p.send(d, params);
   return p;
 }
 async function evaluate(p, expr) {
@@ -266,10 +278,10 @@ check(await evaluate(desk, `[...document.querySelectorAll('#in .item-meta.ok')].
   'console shows the SHA-256 of the received file');
 
 // texts both ways
-const t1 = '手机 → 电脑：验证码 428517 ✓ 👋 https://example.org/?a=1&b=2';
+const t1 = '手机 → 电脑：验证码 BEAM_SECRET_CANARY_99417 ✓ 👋 https://example.org/?a=1&b=2';
 await evaluate(phone, `document.getElementById('text').value = ${JSON.stringify(t1)}; document.getElementById('send-text').click(); true`);
 await waitFor(desk, `[...document.querySelectorAll('#msgs .msg-text')].some(e => e.textContent === ${JSON.stringify(t1)})`, 'phone text on the console');
-const t2 = '电脑 → 手机：收到 🎉\n第二行';
+const t2 = '电脑 → 手机：金丝雀密码🐤九九四一七 🎉\n第二行';
 await evaluate(desk, `document.getElementById('text').value = ${JSON.stringify(t2)}; document.getElementById('send-text').click(); true`);
 await waitFor(phone, `[...document.querySelectorAll('#msgs .msg-text')].some(e => e.textContent === ${JSON.stringify(t2)})`, 'console text on the phone');
 
@@ -404,7 +416,7 @@ await waitFor(phone, "document.querySelectorAll('#out .item').length === 0 && !d
   'the phone\'s list empties (#out-empty visible) after the console removed both files', 10000);
 // the console redraws from its own long poll (a background tab here): wait for it as well
 await waitFor(desk, "document.querySelectorAll('#out .item').length === 0 && document.querySelectorAll('#transfers .item').length === 0",
-  'console: nothing left to send, no leftover transfer row', 5000);
+  'console: nothing left to send, no leftover transfer row');
 
 // back to the page (focus, visibility, network): the phone asks for a fresh snapshot (v=0) at once
 await sleep(1700);
@@ -425,9 +437,8 @@ await sleep(600); // let the 0.16 s colour transitions finish before the screens
 await shot(phone, 'phone-dark-en.png');
 await desk.send('Page.bringToFront'); // a background tab does not run CSS transitions
 await evaluate(desk, "document.getElementById('btn-theme').click(); true");
-await sleep(600);
-const darkColours = await evaluate(desk, "[getComputedStyle(document.body).backgroundColor, getComputedStyle(document.querySelector('.sheet')).backgroundColor, getComputedStyle(document.querySelector('.title')).color].join(' / ')");
-check(darkColours === 'rgb(11, 13, 14) / rgb(17, 19, 21) / rgb(240, 238, 232)', 'dark theme: page #0b0d0e, sheet #111315, text #f0eee8: ' + darkColours);
+await waitFor(desk, "[getComputedStyle(document.body).backgroundColor, getComputedStyle(document.querySelector('.sheet')).backgroundColor, getComputedStyle(document.querySelector('.title')).color].join(' / ') === 'rgb(11, 13, 14) / rgb(17, 19, 21) / rgb(240, 238, 232)'",
+  'dark theme once the transitions end: page #0b0d0e, sheet #111315, text #f0eee8');
 await shot(desk, 'console-dark.png');
 
 // the page, its style, script and the WASM came gzip compressed (Accept-Encoding from Chrome)
@@ -657,11 +668,21 @@ await evaluate(desk, "window.confirm = () => true; document.getElementById('stop
 const code = await new Promise(res => { beam.on('exit', c => res(c)); setTimeout(() => res('timeout'), 10000); });
 check(code === 0, 'beam exits 0 after "stop" in the console (got ' + code + ')');
 check(/stopped: keys and messages wiped/.test(beamOut), 'beam wiped its keys');
+// the pages showed every text in full; the terminal got its number, side and size, never the text
+for (const piece of ['来自电脑的预置消息', 'BEAM_SECRET_CANARY_99417', '验证码', '金丝雀', '九九四一七', '第二行', 'page test'])
+  check(!beamOut.includes(piece), `no text in the terminal: ${piece}`);
+const textLines = beamOut.split(/\r?\n/).filter(l => /^\d\d:\d\d:\d\d  text/.test(l)).map(l => l.slice(10));
+for (const [from, t] of [['phone', t1], ['console', t2], ['console', 'page test 16']])
+  check(textLines.some(l => new RegExp(`^text #\\d+ from ${from} \\(${Buffer.byteLength(t)} bytes\\)$`).test(l)),
+    `the terminal has "text #N from ${from} (${Buffer.byteLength(t)} bytes)"`);
+check(textLines.every(l => /^text #\d+ (from (phone|console) \(\d+ bytes\)|deleted from (phone|console))$/.test(l)) &&
+  textLines.length === 2 + 16 + deleted, `every line about a text is metadata only (${textLines.length}): ${textLines}`);
 await waitFor(desk, "document.getElementById('banner').textContent.length > 0 && stopped", 'console shows that beam stopped');
 await waitFor(phone, "document.getElementById('banner').hidden === false", 'phone notices that beam is gone', 15000);
 check(readdirSync(inbox).every(f => !f.endsWith('.part')), 'no .part file left');
 
 const ver = (await send('Browser.getVersion')).product;
+closing = true;
 ws.close();
 chrome.kill();
 await sleep(300);
@@ -674,4 +695,5 @@ console.log(`browser: ${ver}: console page + phone page (390 px, not a secure co
   `page, style, scripts and WASM sent with Content-Encoding: gzip; ` +
   `focus resyncs the phone; ${nreq} requests, 0 console errors or warnings, 0 HTTP errors, 0 failed, ` +
   `0 outside the beam origin (${internal.length} load(s) of Chrome's built-in PDF viewer); CSP refused an injected inline script and a fetch to another site (${blockedOutside ? 'reported' : 'never reached the network'}); ` +
-  `stop from the console wiped the keys; v1.1.0: ${v110} (${checks} checks)`);
+  `stop from the console wiped the keys; v1.1.0: ${v110}; v1.1.1: every text shown in full in the pages, none in the terminal ` +
+  `(${textLines.length} lines with number, side and bytes) (${checks} checks)`);

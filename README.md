@@ -52,7 +52,8 @@ start; `--no-encrypt` is the same as `--plain`.
 3. On the phone: send files with "Photos & videos" (the system photo picker, several at
    once), "Any file" (the file manager: PDF, ZIP, documents...) or "Take photo" (the
    camera); type or paste texts; download what the computer offers. In the terminal,
-   beam logs each transfer with its speed.
+   beam logs each transfer with its speed. Texts are never shown there, only their number,
+   side and size: `text #1 from phone (12 bytes)`.
 
 **The console** opens in the default browser at `http://127.0.0.1:<port>/` when beam
 starts at a desktop terminal (Windows Terminal, Command Prompt, PowerShell, MSYS2 and
@@ -227,6 +228,10 @@ Windows (with GCC and with Clang and its own lld); macOS only when asked for
     still growing; received files deleted by the console only (403 for a phone), 409
     while receiving or when changed on disk, a link or folder in their place left
     untouched;
+  - canary texts (ASCII, Chinese, emoji) sent from both sides, refused, deleted, preloaded
+    with `--text` or joined to an option by mistake are nowhere in all of stdout and stderr,
+    where each text is a line with its number, side and size; the API gives them in full
+    until they are deleted;
   - files deleted by hand leave the list within 2 s (a preview right after answers 410
     and drops them at once); the whole inbox deleted: the list empties, the next upload
     makes it again (on Linux and macOS "Open folder" too); a regular file in its place
@@ -249,8 +254,9 @@ Windows (with GCC and with Clang and its own lld); macOS only when asked for
   (`data-theme`, the root's `#0b0d0e`, `no-anim`, then transitions back); pages of 10
   for texts, files for the phone, received files and transfers, kept across long polls,
   stepping back when emptied, thumbnails fetched page by page; deletion in the page, a
-  file deleted on disk leaving the list, an open preview of it closing; 0 console
-  errors, 0 failed or outside requests; the CSP blocks an injected inline script.
+  file deleted on disk leaving the list, an open preview of it closing; every text shown
+  in full in the pages and none in the terminal; 0 console errors, 0 failed or outside
+  requests; the CSP blocks an injected inline script.
 
 `./build.sh audit` fails on: a WASM module of 14,336 bytes or more, with imports, other
 exports, custom sections or a growable memory; a program of 204,800 bytes or more,

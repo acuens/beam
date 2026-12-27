@@ -783,16 +783,12 @@ static int add_msg(const char *text, size_t len, int from_pc, uint32_t *id)
 
 int beam_server_add_text(const char *text, size_t len) { return add_msg(text, len, 1, NULL); }
 
-static void log_text(const char *who, const char *t, size_t n)
+/* A text can be a password or a private message, and a terminal keeps what it shows after the
+   text is deleted: its number, side and size only, never any of it. This function is not even
+   given the text. */
+static void log_text(uint32_t id, int from_pc, size_t len)
 {
-    char shown[400];
-    size_t k = n < 300 ? n : 300, i;
-    while (k < n && k && ((uint8_t)t[k] & 0xc0) == 0x80) k--; /* cut on a character boundary */
-    memcpy(shown, t, k);
-    shown[k] = 0;
-    for (i = 0; i < k; i++)
-        if (shown[i] == '\n' || shown[i] == '\r' || shown[i] == '\t') shown[i] = ' ';
-    beam_log("text from %s: %s%s", who, shown, k < n ? " ..." : "");
+    beam_log("text #%u from %s (%u bytes)", (unsigned)id, from_pc ? "console" : "phone", (unsigned)len);
 }
 
 static void api_msg(conn *c, req *r, int from_pc)
@@ -815,7 +811,7 @@ static void api_msg(conn *c, req *r, int from_pc)
         if (add_msg((const char *)p, plen, from_pc, &id)) respond_err(c, r, 400, "text");
         else {
             char j[48];
-            log_text(from_pc ? "console" : "phone", (const char *)p, plen);
+            log_text(id, from_pc, plen);
             snprintf(j, sizeof j, "{\"id\":%u}", (unsigned)id);
             respond_json(c, r, 200, j);
         }
@@ -843,7 +839,7 @@ static void api_msg_del(conn *c, req *r, uint32_t id, int from_pc)
             break;
         }
     plat_mutex_unlock(&G.lock);
-    if (found) beam_log("text #%u deleted from the %s", (unsigned)id, from_pc ? "console" : "phone");
+    if (found) beam_log("text #%u deleted from %s", (unsigned)id, from_pc ? "console" : "phone");
     respond_json(c, r, found ? 200 : 404, found ? "{\"ok\":1}" : "{\"err\":\"gone\"}");
 }
 
@@ -1932,7 +1928,7 @@ static void host_clip_send(conn *c, req *r)
     else if (add_msg(t, n, 1, &id)) respond_err(c, r, 400, "text");
     else {
         char j[48];
-        beam_log("text from the clipboard (%u bytes) queued for the phone", (unsigned)n);
+        log_text(id, 1, n);
         snprintf(j, sizeof j, "{\"id\":%u}", (unsigned)id);
         respond_json(c, r, 200, j);
     }

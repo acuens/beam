@@ -232,7 +232,9 @@ keeps showing a stale list.
 message's text in the hub's memory (`beam_wipe`), frees it and removes it from the list;
 `ver` changes, so waiting long polls answer at once, and every client drops it on the
 next state document (`msg_ids`). No confirmation is asked: a message is easy to send
-again.
+again. The hub's terminal output never holds any of a message, so nothing of it is left
+there either: `text #<id> from phone (<N> bytes)` or `from console` when it arrives (`N` in
+UTF-8 bytes), `text #<id> deleted from phone` or `from console` when it goes.
 
 `POST /api/host/in/<id>/del` (console only) acts on the hub's own record: the path is the
 inbox the hub started with and the name it saved the file under; nothing but the id comes

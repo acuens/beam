@@ -2,7 +2,33 @@
 
 All notable user-facing changes to this project are documented here. The wire protocol
 of [docs/PROTOCOL.md](docs/PROTOCOL.md) and `beam_crypto.wasm` are unchanged since v1.0.0:
-any page and client of v1.0.x works with v1.1.0.
+any page and client of v1.0.x works with v1.1.x.
+
+## v1.1.1
+
+- **Privacy: texts no longer appear in the terminal.** beam printed the start of every text
+  sent from the phone or the console (`text from phone: ...`), so a password, a code or a
+  private message stayed in the terminal's scrollback after it was deleted in the page. A
+  text is now one line with its number, side and size in UTF-8 bytes, and nothing of its
+  contents, in every mode and with no option to bring it back:
+
+  ```text
+  05:24:02  text #1 from phone (12 bytes)
+  05:24:39  text #2 from console (24 bytes)
+  05:25:10  text #1 deleted from phone
+  ```
+
+  "Send this computer's clipboard" logs the same line. A text joined to its option by
+  mistake (`--text=...`, `-t...`) is no longer repeated in the error message. The pages
+  show texts in full as before, until they are deleted. If you ran an earlier version with
+  sensitive texts, clear that terminal's scrollback and any saved output.
+- **Version**: the program's version is `BEAM_VERSION` in `src/net/server.h` (a local build
+  said `beam dev`); `VERSION=` for `./build.sh` still overrides it.
+- **Tests**: `test/e2e_test.py` sends canary texts (ASCII, Chinese and emoji) from both sides
+  and finds none of them in all of stdout and stderr; `test/browser_check.mjs` checks the
+  same on a real browser session, runs in Node.js 24 as in Bun (no request bodies in the
+  DevTools events: a 1 MiB one closed Node's WebSocket) and fails at once, instead of
+  waiting forever, when the DevTools connection closes.
 
 ## v1.1.0
 

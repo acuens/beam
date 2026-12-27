@@ -68,6 +68,16 @@ static int usage_error(const char *msg, const char *arg)
     return 2;
 }
 
+/* What follows the name of an option beam does not know may be a text ("--text=..." and "-t..."
+   are not forms it takes): the message names the option alone. */
+static int unknown_option(const char *a)
+{
+    if (!strncmp(a, "--text", 6)) return usage_error("a space goes between the option and its text: --text TEXT", NULL);
+    if (!strncmp(a, "-t", 2)) return usage_error("a space goes between the option and its text: -t TEXT", NULL);
+    fprintf(stderr, "beam: unknown option %.*s\n(beam --help for usage)\n", (int)strcspn(a, "= \t\r\n"), a);
+    return 2;
+}
+
 #define QR_QUIET 2 /* light modules around the code in the terminal */
 
 static void print_qr(const char *url, int ascii, int vt)
@@ -156,7 +166,7 @@ int main(int argc, char **argv)
         else if (!strcmp(a, "--ascii")) ascii = 1;
         else if (!strcmp(a, "--")) {
             while (++i < argc && nfiles < 256) files[nfiles++] = argv[i];
-        } else if (a[0] == '-' && a[1]) return usage_error("unknown option", a);
+        } else if (a[0] == '-' && a[1]) return unknown_option(a);
         else {
             if (nfiles == 256) return usage_error("too many files (at most 256)", NULL);
             files[nfiles++] = a;

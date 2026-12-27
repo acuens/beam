@@ -12,7 +12,7 @@
 #include "plat.h"
 
 #ifndef BEAM_VERSION
-#define BEAM_VERSION "dev"
+#define BEAM_VERSION "1.1.1" /* the first entry of CHANGELOG.md; build.sh VERSION= overrides it */
 #endif
 
 typedef struct {
