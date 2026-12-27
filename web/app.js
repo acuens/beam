@@ -72,7 +72,13 @@ const COPY = {
     reveal: '打开位置',
     revealFail: '打不开文件所在的文件夹',
     tooBigPreview: '文件太大，不在浏览器里预览：请点「打开位置」，用本机程序打开',
-    playFail: '浏览器播放不了这个文件：请点「打开位置」，用本机播放器打开'
+    playFail: '浏览器播放不了这个文件：请点「打开位置」，用本机播放器打开',
+    previewChanged: '这个文件在收件文件夹里被改动过：请点「打开位置」查看',
+    del: '删除', delConfirm: '确认删除？',
+    delChanged: '这个文件收到后在磁盘上被改动过，没有删除',
+    delBusy: '还在接收中，不能删除', delFail: '删除失败',
+    clearDone: '清除已完成',
+    prev: '← 上一页', next: '下一页 →', pageInfo: '第 {p} / {t} 页 · 共 {n} 项'
   },
   en: {
     themeDark: 'Dark', themeLight: 'Light',
@@ -132,7 +138,13 @@ const COPY = {
     reveal: 'Show in folder',
     revealFail: 'Could not show the file in its folder',
     tooBigPreview: 'Too large to preview in the browser: use Show in folder and open it with an app',
-    playFail: 'The browser cannot play this file: use Show in folder and open it with a player'
+    playFail: 'The browser cannot play this file: use Show in folder and open it with a player',
+    previewChanged: 'The file was changed in the inbox folder: use Show in folder to see it',
+    del: 'Delete', delConfirm: 'Delete?',
+    delChanged: 'Changed on disk since it was received: not deleted',
+    delBusy: 'Still receiving: cannot delete', delFail: 'Could not delete',
+    clearDone: 'Clear done',
+    prev: '← Prev', next: 'Next →', pageInfo: 'Page {p} / {t} · {n} items'
   }
 };
 
@@ -341,6 +353,36 @@ function flash(text) {
   flashTimer = setTimeout(() => { if (bannerKind === 'flash') banner(null); }, 4000);
 }
 
+// ---- pages: 10 entries a page under every list that grows; a page bar only past 10.
+// The page each list is on survives the long poll's redraws; it is only clamped, so a
+// deleted last entry of a page shows the page before it, never an empty one.
+const PAGE_SIZE = 10;
+const pages = { msgs: 1, out: 1, in: 1, transfers: 1 };
+const pagers = {};
+const redraw = { msgs: () => renderMsgs(), out: () => renderOut(true), in: () => renderIn(true), transfers: () => renderTransfers() };
+
+function pageOf(key, items) {
+  const total = Math.max(1, Math.ceil(items.length / PAGE_SIZE));
+  pages[key] = Math.min(Math.max(1, pages[key]), total);
+  const nav = $('pg-' + key);
+  nav.hidden = items.length <= PAGE_SIZE;
+  if (!nav.hidden) {
+    let p = pagers[key];
+    if (!p) { // built once and updated in place: no flicker
+      const turn = d => { pages[key] += d; redraw[key](); };
+      p = pagers[key] = { prev: button('', 'btn small', () => turn(-1)), info: el('span', 'pager-info tnum'),
+        next: button('', 'btn small', () => turn(1)) };
+      nav.append(p.prev, p.info, p.next);
+    }
+    p.prev.textContent = t('prev');
+    p.next.textContent = t('next');
+    p.prev.disabled = pages[key] <= 1;
+    p.next.disabled = pages[key] >= total;
+    p.info.textContent = t('pageInfo', { p: pages[key], t: total, n: items.length });
+  }
+  return items.slice((pages[key] - 1) * PAGE_SIZE, pages[key] * PAGE_SIZE);
+}
+
 // ---- language and theme, shared with acuens.github.io ----
 function renderChrome() {
   document.documentElement.lang = ui.lang === 'zh' ? 'zh-CN' : 'en';
@@ -359,8 +401,9 @@ function renderChrome() {
   renderOut(true);
   for (const it of transfers) {
     if (it.status) it.meta.textContent = it.status();
-    if (it.btn.isConnected) it.btn.textContent = t('cancel');
+    if (!it.done) it.btn.textContent = t('cancel');
   }
+  renderTransfers();
   renderIn();
   if (isHost) renderIps();
 }
@@ -397,9 +440,26 @@ function transferItem(name, size) {
   it.meta = el('div', 'item-meta tnum');
   setStatus(it, () => `${fmtSize(size)} · ${t('waiting')}`);
   it.li.append(it.bar, top, it.meta);
-  $('transfers').prepend(it.li);
   transfers.push(it);
+  renderTransfers();
   return it;
+}
+
+// Newest first, 10 a page; each row is a live element (progress updates it in place).
+function renderTransfers() {
+  const ul = $('transfers');
+  const rows = pageOf('transfers', [...transfers].reverse()).map(it => it.li);
+  if (rows.length !== ul.children.length || rows.some((li, i) => ul.children[i] !== li)) {
+    ul.textContent = '';
+    ul.append(...rows);
+  }
+  $('transfers-tools').hidden = !transfers.some(it => it.done);
+}
+
+// "Clear done": finished, cancelled and failed rows go; queued and running ones stay.
+function clearDone() {
+  for (let i = transfers.length - 1; i >= 0; i--) if (transfers[i].done) transfers.splice(i, 1);
+  renderTransfers();
 }
 
 function progress(it, done, t0) {
@@ -410,10 +470,12 @@ function progress(it, done, t0) {
 
 function finish(it, fn, ok) {
   it.btn.remove();
+  it.done = true;
   setStatus(it, fn);
   it.meta.className = 'item-meta tnum ' + (ok ? 'ok' : 'bad');
   if (ok) it.bar.style.width = '100%';
   else it.bar.style.width = '0';
+  $('transfers-tools').hidden = false;
 }
 
 function enqueue(files) {
@@ -497,8 +559,8 @@ async function hostAdd(file, it) {
     { 'X-Beam-Name': encodeURIComponent(file.name) });
   if (res.status !== 200) throw new Error(errText(res));
   // the file is now listed under "Waiting for the phone": no second, finished row up here
-  it.li.remove();
   transfers.splice(transfers.indexOf(it), 1);
+  renderTransfers();
 }
 
 // ---- downloads: computer to phone ----
@@ -605,7 +667,7 @@ async function download(f) {
 }
 
 function renderOut(force) {
-  const sig = JSON.stringify(outFiles) + ui.lang;
+  const sig = JSON.stringify(outFiles) + ui.lang + pages.out;
   if (!force && sig === outSig) return;
   outSig = sig;
   for (const id of [...dls.keys()]) if (!outFiles.some(f => f.id === id)) dls.delete(id);
@@ -613,7 +675,7 @@ function renderOut(force) {
   ul.textContent = '';
   outMeta.clear();
   $('out-empty').hidden = outFiles.length > 0;
-  for (const f of outFiles) {
+  for (const f of pageOf('out', outFiles)) { // in the order they were queued
     const li = el('li', 'item');
     const top = el('div', 'item-top');
     top.append(el('span', 'item-name', f.name));
@@ -650,17 +712,23 @@ const KINDS = [
   { kind: 'text', re: /\.(txt|md|log|json|csv|ya?ml|toml|ini|conf|c|h|py|js|ts|css|sh)$/i, type: /^text\/plain\b/, max: 2 * 1048576 }
 ];
 const THUMB_AUTO = 25 * 1048576; // larger images load only when asked
-const inPreviews = new Map(); // image id -> { url, promise, failed, img }
-let lb = null; // the lightbox's content: { kind, url, own, shared }
+const THUMB_KEEP = 40; // images kept as blob: URLs, the least recently shown dropped first
+const inPreviews = new Map(); // image id -> { url, promise, failed, img }, least recently used first
+let lb = null; // the lightbox's content: { id, kind, url, own, shared }
 let lbSeq = 0;
 let lbReturn = null;
+let delArm = { id: 0, until: 0 }; // a Delete pressed once on a saved file: pressed again to delete
 
 const kindOf = f => (f.st === 'ok' && KINDS.find(k => k.re.test(f.name))) || null;
 
 // The received file as a Blob, refused unless its type is the one of its kind.
 async function fetchIn(f, k) {
   const r = await api('GET', `/api/host/in/${f.id}`);
-  if (!r.ok) throw await httpError(r);
+  if (!r.ok) {
+    const e = await httpError(r);
+    if (r.status === 410) kickPoll(); // gone from the inbox: the server dropped it, fetch the list now
+    throw e;
+  }
   const blob = await r.blob();
   if (!k.type.test(blob.type)) throw new Error('type');
   return blob;
@@ -668,10 +736,9 @@ async function fetchIn(f, k) {
 
 function previewEntry(id) {
   let p = inPreviews.get(id);
-  if (!p) {
-    p = { url: '', promise: null, failed: false, broken: false, img: null, fail: null };
-    inPreviews.set(id, p);
-  }
+  if (p) inPreviews.delete(id); // to the end: the most recently used
+  else p = { url: '', promise: null, failed: false, broken: false, img: null, fail: null };
+  inPreviews.set(id, p);
   return p;
 }
 
@@ -696,10 +763,17 @@ function preview(f) {
   return p.promise;
 }
 
-// Frees the images of files no longer listed (all of them without `keep`).
-function dropPreviews(keep) {
+// Frees the images of files no longer listed (all of them without `keep`), then, past
+// THUMB_KEEP, the least recently shown ones that are neither on screen nor in the lightbox.
+function dropPreviews(keep, shown) {
   for (const [id, p] of inPreviews) {
     if (keep && keep.has(id)) continue;
+    if (p.url) URL.revokeObjectURL(p.url);
+    inPreviews.delete(id);
+  }
+  for (const [id, p] of inPreviews) {
+    if (inPreviews.size <= THUMB_KEEP) break;
+    if ((shown && shown.has(id)) || (lb && lb.id === id)) continue;
     if (p.url) URL.revokeObjectURL(p.url);
     inPreviews.delete(id);
   }
@@ -725,15 +799,16 @@ async function openLightbox(f) {
       url = URL.createObjectURL(blob);
     }
   } catch (e) {
-    if (seq === lbSeq) flash(e.status === 404 || e.status === 410 ? t('previewGone') : t('previewFail'));
+    if (seq === lbSeq) flash(e.message === 'changed' ? t('previewChanged') : e.status === 404 || e.status === 410 ? t('previewGone') : t('previewFail'));
     return;
   }
-  if (!url || stopped || seq !== lbSeq) {
+  // stopped, a later click, or the file left the list while it was being fetched
+  if (!url || stopped || seq !== lbSeq || !inFiles.some(x => x.id === f.id)) {
     if (url && k.kind !== 'image') URL.revokeObjectURL(url);
     return;
   }
   closeLightbox(); // never two at once
-  lb = { kind: k.kind, url, own: k.kind !== 'image', shared: false };
+  lb = { id: f.id, kind: k.kind, url, own: k.kind !== 'image', shared: false };
   if (k.kind === 'image') {
     $('lb-img').src = url;
     $('lb-img').alt = f.name;
@@ -790,7 +865,44 @@ function closeLightbox() {
 async function revealIn(f) {
   const r = await api('POST', `/api/host/in/${f.id}/reveal`).catch(() => null);
   if (r && r.ok) return;
-  flash(r && (r.status === 404 || r.status === 410) ? t('previewGone') : t('revealFail'));
+  const e = r ? await errOf(r) : '';
+  if (r && r.status === 410) kickPoll();
+  flash(e === 'changed' ? t('previewChanged') : r && (r.status === 404 || r.status === 410) ? t('previewGone') : t('revealFail'));
+}
+
+// Delete on a received file: one press removes a failed entry; a saved file asks first
+// (the button reads "Delete?" for 4 s, even across redraws) and is deleted on the second.
+function inDelButton(f) {
+  const armed = () => delArm.id === f.id && Date.now() < delArm.until;
+  const show = () => {
+    const on = armed();
+    b.textContent = on ? t('delConfirm') : t('del');
+    b.classList.toggle('danger', on);
+    b.classList.toggle('confirm', on);
+    if (on) setTimeout(() => { if (b.isConnected) show(); }, delArm.until - Date.now() + 50);
+  };
+  const b = button('', 'btn small', async () => {
+    if (f.st === 'ok' && !armed()) {
+      delArm = { id: f.id, until: Date.now() + 4000 };
+      show();
+      return;
+    }
+    delArm = { id: 0, until: 0 };
+    b.disabled = true;
+    const r = await api('POST', `/api/host/in/${f.id}/del`).catch(() => null);
+    const e = r && !r.ok ? await errOf(r) : '';
+    if (r && (r.ok || r.status === 404)) { // deleted, or already gone: off the list at once
+      inFiles = inFiles.filter(x => x.id !== f.id);
+      renderIn(true);
+    } else {
+      flash(e === 'changed' ? t('delChanged') : e === 'busy' ? t('delBusy') : t('delFail'));
+      b.disabled = false;
+      show();
+    }
+    kickPoll();
+  });
+  show();
+  return b;
 }
 
 // ---- the 56×56 tile left of every received file: the image itself, or a line icon of
@@ -871,16 +983,19 @@ function tile(f, k) {
   return fileIcon(f, open); // other kinds, and images too large to load by themselves
 }
 
-function renderIn() {
+function renderIn(force) {
   if (!isHost) return;
-  const sig = JSON.stringify(inFiles) + ui.lang;
-  if (sig === inSig) return; // nothing changed: no redraw, no flicker
+  const sig = JSON.stringify(inFiles) + ui.lang + pages.in;
+  if (!force && sig === inSig) return; // nothing changed: no redraw, no flicker
   inSig = sig;
-  dropPreviews(new Set(inFiles.map(f => f.id)));
+  // deleted here, deleted on disk or with its folder: a preview of it closes, its image is freed
+  if (lb && !inFiles.some(f => f.id === lb.id && f.st === 'ok')) closeLightbox();
   const ul = $('in');
   ul.textContent = '';
   $('in-empty').hidden = inFiles.length > 0;
-  for (const f of [...inFiles].reverse()) {
+  const shown = pageOf('in', [...inFiles].reverse()); // newest first; thumbnails for this page only
+  dropPreviews(new Set(inFiles.map(f => f.id)), new Set(shown.map(f => f.id)));
+  for (const f of shown) {
     const li = el('li', 'item');
     const bar = el('div', 'bar');
     const main = el('div', 'item-main');
@@ -905,6 +1020,7 @@ function renderIn() {
     li.append(tile(f, k));
     if (k) top.append(button(t('view'), 'btn small', () => openLightbox(f)));
     if (f.st === 'ok') top.append(button(t('reveal'), 'btn small', () => revealIn(f)));
+    if (f.st !== 'recv') top.append(inDelButton(f));
     main.append(top, meta);
     li.append(main);
     ul.append(li);
@@ -934,10 +1050,21 @@ async function copyText(text) {
   return ok;
 }
 
+// Deleted for both sides (the phone's and the console's lists follow msg_ids). No dialog:
+// a message already deleted elsewhere (404) or a failure just resyncs the list.
+async function delMsg(id) {
+  const r = await api('POST', `/api/msg/${id}/del`).catch(() => null);
+  if (r && (r.ok || r.status === 404)) {
+    msgs = msgs.filter(x => x.id !== id);
+    renderMsgs();
+  }
+  kickPoll();
+}
+
 function renderMsgs() {
   const ul = $('msgs');
   ul.textContent = '';
-  for (const m of [...msgs].reverse()) {
+  for (const m of pageOf('msgs', [...msgs].reverse())) { // newest first
     const li = el('li', 'item');
     const head = el('div', 'msg-head');
     head.append(el('span', 'who', m.from === 'pc' ? t('fromPc') : t('fromPhone')));
@@ -950,6 +1077,7 @@ function renderMsgs() {
         flash(r && r.ok ? t('clipDone') : t('noClip'));
       }));
     }
+    acts.append(button(t('del'), 'btn small', () => delMsg(m.id)));
     head.append(acts);
     li.append(head, el('div', 'msg-text', m.text));
     ul.append(li);
@@ -987,6 +1115,16 @@ function apply(s) {
     renderBadge();
   }
   let changed = false;
+  // msg_ids lists every message the hub still keeps: the others were deleted (here, on the
+  // other side, or by another tab). Ids only grow, so lastMsg stays right after a deletion.
+  if (Array.isArray(s.msg_ids)) {
+    const live = new Set(s.msg_ids);
+    const kept = msgs.filter(x => live.has(x.id));
+    if (kept.length !== msgs.length) {
+      msgs = kept;
+      changed = true;
+    }
+  }
   for (const x of s.msgs) {
     if (x.id > lastMsg) {
       msgs.push(x);
@@ -1000,7 +1138,7 @@ function apply(s) {
   renderOut(false);
   if (isHost) {
     inFiles = s.in || [];
-    renderIn();
+    renderIn(false);
   }
 }
 
@@ -1137,6 +1275,7 @@ function bindUi() {
     });
   }
   $('send-text').addEventListener('click', sendText);
+  $('clear-done').addEventListener('click', clearDone);
   $('text').addEventListener('keydown', e => {
     if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
       e.preventDefault();
@@ -1193,6 +1332,9 @@ async function main() {
   $('drop').hidden = !isHost; // phones get the photo picker, any file and the camera instead
   $('pick').hidden = isHost;
   renderChrome();
+  // theme.js froze transitions before the first paint; the page is drawn in its theme now,
+  // so let them run again from the frame after next (as on acuens.dev)
+  requestAnimationFrame(() => requestAnimationFrame(() => document.documentElement.classList.remove('no-anim')));
   if (!K64) {
     banner(t('noKey'), 'fatal');
     return;

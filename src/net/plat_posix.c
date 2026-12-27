@@ -404,21 +404,26 @@ int plat_rename_noreplace(const char *from, const char *to)
     return 0;
 }
 
-int plat_mkdirs(const char *path)
+int plat_ensure_dir(const char *dir)
 {
     char buf[4096];
-    size_t i, n = strlen(path);
+    size_t i, n = strlen(dir);
     struct stat st;
-    if (n >= sizeof buf) return -1;
-    memcpy(buf, path, n + 1);
+    if (!n || n >= sizeof buf) return -1;
+    if (!stat(dir, &st)) return S_ISDIR(st.st_mode) ? 0 : -1; /* there already, or a file in the way */
+    memcpy(buf, dir, n + 1);
+    while (n > 1 && buf[n - 1] == '/') buf[--n] = 0;
     for (i = 1; i <= n; i++)
         if (buf[i] == '/' || buf[i] == 0) {
             char c = buf[i];
+            if (i && buf[i - 1] == '/') continue; /* "a//b" */
             buf[i] = 0;
-            if (mkdir(buf, 0777) && errno != EEXIST) return -1;
+            /* EEXIST: there already, or made by someone else just now; a file of that name
+               makes the next level or the final check fail */
+            if (mkdir(buf, 0755) && errno != EEXIST) return -1;
             buf[i] = c;
         }
-    return stat(path, &st) == 0 && S_ISDIR(st.st_mode) ? 0 : -1;
+    return stat(buf, &st) == 0 && S_ISDIR(st.st_mode) ? 0 : -1;
 }
 
 int plat_mkdir_private(const char *path)
@@ -439,6 +444,15 @@ int plat_file_size(const char *path, uint64_t *size)
     if (!S_ISREG(st.st_mode)) return -2;
     *size = (uint64_t)st.st_size;
     return 0;
+}
+
+int plat_file_kind(const char *path, uint64_t *size)
+{
+    struct stat st;
+    if (lstat(path, &st)) return errno == ENOENT || errno == ENOTDIR ? PLAT_FILE_GONE : PLAT_FILE_ERR;
+    if (!S_ISREG(st.st_mode)) return PLAT_FILE_OTHER; /* S_ISLNK, S_ISDIR, devices, FIFOs */
+    *size = (uint64_t)st.st_size;
+    return PLAT_FILE_REG;
 }
 
 int plat_abspath(const char *in, char *out, size_t cap)

@@ -56,7 +56,11 @@
 }
 
 * { box-sizing: border-box; margin: 0; padding: 0; }
-html { font-synthesis: none; }
+/* As on acuens.dev: theme.js sets data-theme and no-anim before the first paint, so a dark
+   page starts dark (overscroll included) and nothing animates until app.js lifts no-anim. */
+html { font-synthesis: none; background: var(--page-bg); color-scheme: light; }
+html[data-theme="dark"] { color-scheme: dark; }
+html.no-anim, html.no-anim * { transition: none !important; }
 button, input, select, textarea { font-family: inherit; }
 [hidden] { display: none !important; }
 
@@ -234,6 +238,11 @@ textarea::placeholder { color: var(--fg-muted); }
 .item-meta.ok { color: var(--ok); }
 .item-meta.bad { color: var(--bad); }
 .item .btn { position: relative; flex: none; }
+.btn.confirm { border-color: var(--bad); }
+/* ---- pages: a bar under a list of more than 10 entries */
+.pager { display: flex; align-items: center; justify-content: center; gap: 10px; flex-wrap: wrap; }
+.pager-info { font-size: 12.5px; color: var(--fg-muted); }
+.list-tools { display: flex; justify-content: flex-end; }
 .bar { position: absolute; left: 0; top: 0; bottom: 0; width: 0; background: var(--bar); transition: width 0.2s linear; }
 /* received files on the console: a 56×56 tile (thumbnail or icon), then name and status */
 .item-main { position: relative; flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 4px; }

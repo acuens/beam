@@ -21,6 +21,9 @@
 #   VERSION   version string of the CLI. Default: dev
 #   BIG_MIB   also download a file of this many MiB in the e2e test (memory check). Default: 0
 #   AUDIT_IDENTITY=0  audit privacy without checking commit authors
+#   SANITIZE=1  test only, Linux and macOS: the unit tests and the program built with
+#             AddressSanitizer, UndefinedBehaviorSanitizer and LeakSanitizer (any finding
+#             stops the run), unstripped; never for a release (audit cli refuses it)
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -32,7 +35,10 @@ GLIBC_MAX=2.34     # newest glibc symbol version the Linux program may need
 WASM_MEM=5242880   # 80 pages, fixed: initial = maximum
 WASM_EXPORTS="beam_wasm_io beam_wasm_io_cap beam_wasm_key beam_wasm_init beam_wasm_auth beam_wasm_seal_chunk beam_wasm_open_chunk beam_wasm_seal_msg beam_wasm_open_msg beam_wasm_wipe beam_wasm_selftest"
 CORE_SRC=(src/core/beam_crypto.c src/core/beam_name.c src/core/beam_qr.c src/core/beam_selftest.c)
-NET_SRC=(src/net/server.c src/net/gunzip.c src/net/plat_posix.c src/net/plat_win.c)
+PLAT_SRC=(src/net/plat_posix.c src/net/plat_win.c)
+NET_SRC=(src/net/server.c src/net/gunzip.c "${PLAT_SRC[@]}")
+WIN_LIBS=(-lws2_32 -liphlpapi -lbcrypt -lshell32 -luser32)
+SAN_FLAGS=(-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -g)
 
 die() { echo "build.sh: $*" >&2; exit 1; }
 
@@ -43,6 +49,8 @@ case "$(uname -s)" in
     *) die "unsupported system $(uname -s)" ;;
 esac
 CLI_OUT=build/beam$EXE
+SANITIZE=${SANITIZE:-0}
+[ "$SANITIZE" = 0 ] || [ "$OS" != windows ] || die "SANITIZE=1: Linux and macOS only"
 
 find_python() {
     local c
@@ -91,20 +99,27 @@ build_wasm() {
 }
 
 build_cli() {
-    local cc flags=(-std=c99 -O2 -Wall -Wextra -Werror "-DBEAM_VERSION=\"$VERSION\"" -Ibuild) libs=()
+    # -fno-unroll-loops: GCC's own -O2 choice; Clang unrolls at -O2, and its program came out
+    # about 15 KB larger for nothing a LAN transfer notices (200 KB on Windows, CLI_MAX 204800)
+    local cc flags=(-std=c99 -O2 -fno-unroll-loops -Wall -Wextra -Werror "-DBEAM_VERSION=\"$VERSION\"" -Ibuild) libs=()
     mkdir -p build
     if [ ! -f build/beam_crypto.wasm ]; then build_wasm; else pack_web; fi
     case $OS in
         linux)
             cc=${CC:-cc}
-            # -U first: Ubuntu's gcc already defines _FORTIFY_SOURCE=3, and redefining it warns.
-            flags+=(-fPIE -pie -fstack-protector-strong -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2
-                "-Wl,-z,relro" "-Wl,-z,now" -s -pthread) ;;
+            if [ "$SANITIZE" != 0 ]; then
+                flags+=("${SAN_FLAGS[@]}" -U_FORTIFY_SOURCE -pthread)
+            else
+                # -U first: Ubuntu's gcc already defines _FORTIFY_SOURCE=3, and redefining it warns.
+                flags+=(-fPIE -pie -fstack-protector-strong -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2
+                    "-Wl,-z,relro" "-Wl,-z,now" -s -pthread)
+            fi ;;
         macos)
             cc=${CC:-cc}
             # Without a deployment target the binary is marked for the SDK's macOS and refuses
             # to start on older systems.
-            flags+=("-mmacosx-version-min=$MACOS_MIN" -fstack-protector-strong -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2 -pthread) ;;
+            flags+=("-mmacosx-version-min=$MACOS_MIN" -fstack-protector-strong -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2 -pthread)
+            [ "$SANITIZE" = 0 ] || flags+=("${SAN_FLAGS[@]}") ;;
         windows)
             cc=${CC:-gcc}
             "$cc" -dumpmachine 2>/dev/null | grep -Eq 'mingw|windows-gnu' ||
@@ -112,12 +127,12 @@ build_cli() {
             # Static runtime: no libgcc_s / libwinpthread DLLs (Win32 threads, not pthreads).
             # No -fstack-protector: MinGW's libssp would import ADVAPI32. ASLR and DEP via PE flags.
             flags+=(-static -s "-Wl,--dynamicbase" "-Wl,--nxcompat" "-Wl,--high-entropy-va")
-            libs+=(-lws2_32 -liphlpapi -lbcrypt -lshell32 -luser32) ;;
+            libs+=("${WIN_LIBS[@]}") ;;
     esac
     # libs is empty except on Windows; macOS's /bin/bash 3.2 calls "${libs[@]}" of an empty
     # array unbound under set -u, hence the ${...+...} form (Bash 3.2 to 5.x).
     "$cc" "${flags[@]}" -o "$CLI_OUT" src/cli.c "${NET_SRC[@]}" "${CORE_SRC[@]}" "${libs[@]+"${libs[@]}"}"
-    if [ "$OS" = macos ]; then
+    if [ "$OS" = macos ] && [ "$SANITIZE" = 0 ]; then
         strip "$CLI_OUT"
         # strip invalidates the linker's ad-hoc signature, and Apple silicon kills an arm64
         # binary whose signature is invalid: sign it again (ad hoc).
@@ -127,18 +142,30 @@ build_cli() {
 }
 
 run_tests() {
-    local cc=${CC:-cc} py js args=()
-    if [ "$OS" = windows ]; then cc=${CC:-gcc}; fi
+    local cc=${CC:-cc} py js args=() tflags=(-std=c99 -O2 -Wall -Wextra -Werror) plat=(-pthread)
+    if [ "$OS" = windows ]; then
+        cc=${CC:-gcc}
+        plat=("${WIN_LIBS[@]}")
+    fi
+    if [ "$SANITIZE" != 0 ]; then
+        tflags+=("${SAN_FLAGS[@]}")
+        # LeakSanitizer runs with ASan on Linux (Apple's ASan has no leak detection)
+        if [ "$OS" = linux ]; then export ASAN_OPTIONS=${ASAN_OPTIONS:-halt_on_error=1:detect_leaks=1}
+        else export ASAN_OPTIONS=${ASAN_OPTIONS:-halt_on_error=1}; fi
+        export UBSAN_OPTIONS=${UBSAN_OPTIONS:-halt_on_error=1:print_stacktrace=1}
+    fi
     mkdir -p build
     py=$(find_python) || die "test: needs Python 3.8+ (set PYTHON)"
-    "$cc" -std=c99 -O2 -Wall -Wextra -Werror -o "build/test_core$EXE" test/test_core.c "${CORE_SRC[@]}"
+    # the unit tests take the platform layer too, for plat_ensure_dir and plat_file_kind
+    "$cc" "${tflags[@]}" -o "build/test_core$EXE" test/test_core.c "${CORE_SRC[@]}" "${PLAT_SRC[@]}" "${plat[@]}"
     "./build/test_core$EXE"
-    "$cc" -std=c99 -O2 -Wall -Wextra -Werror -o "build/gunzip_check$EXE" test/gunzip_check.c src/net/gunzip.c
+    "$cc" "${tflags[@]}" -o "build/gunzip_check$EXE" test/gunzip_check.c src/net/gunzip.c
     build_cli # never test a stale binary
     args=(--kat "build/test_core$EXE" --gunzip "build/gunzip_check$EXE" --cli "$CLI_OUT" --wasm build/beam_crypto.wasm
         --big-mib "${BIG_MIB:-0}")
     if js=$(find_js); then args+=(--js "$js"); fi
     if [ "${REQUIRE_JS:-0}" = 1 ]; then args+=(--require-js); fi
+    if [ "$SANITIZE" != 0 ]; then args+=(--sanitized); fi
     "$py" -I test/e2e_test.py "${args[@]}"
 }
 
@@ -146,6 +173,7 @@ run_tests() {
 audit_cli() {
     local size libs bad
     [ -x "$CLI_OUT" ] || die "audit cli: no $CLI_OUT (./build.sh cli)"
+    [ "$SANITIZE" = 0 ] || die "audit cli: not for a SANITIZE=1 build"
     size=$(wc -c < "$CLI_OUT" | tr -d ' ')
     [ "$size" -lt "$CLI_MAX" ] || die "audit cli: $CLI_OUT is $size bytes, limit $CLI_MAX"
     case $OS in

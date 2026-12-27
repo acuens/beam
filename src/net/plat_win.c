@@ -29,12 +29,12 @@
 
 /* ---------------------------------------------------------------- UTF-8 <-> UTF-16 */
 
-static wchar_t *wide(const char *s)
+static WCHAR *wide(const char *s)
 {
     int n = MultiByteToWideChar(CP_UTF8, 0, s, -1, NULL, 0);
-    wchar_t *w;
+    WCHAR *w;
     if (n <= 0) return NULL;
-    w = (wchar_t *)malloc((size_t)n * sizeof(wchar_t));
+    w = (WCHAR *)malloc((size_t)n * sizeof(WCHAR));
     if (w && MultiByteToWideChar(CP_UTF8, 0, s, -1, w, n) <= 0) {
         free(w);
         return NULL;
@@ -42,7 +42,7 @@ static wchar_t *wide(const char *s)
     return w;
 }
 
-static int narrow(const wchar_t *w, char *out, size_t cap)
+static int narrow(const WCHAR *w, char *out, size_t cap)
 {
     int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, out, (int)cap, NULL, NULL);
     if (n <= 0) {
@@ -52,7 +52,7 @@ static int narrow(const wchar_t *w, char *out, size_t cap)
     return 0;
 }
 
-static char *narrow_alloc(const wchar_t *w, int wlen, size_t *len)
+static char *narrow_alloc(const WCHAR *w, int wlen, size_t *len)
 {
     int n = WideCharToMultiByte(CP_UTF8, 0, w, wlen, NULL, 0, NULL, NULL);
     char *s;
@@ -75,7 +75,9 @@ int plat_net_init(void)
 
 bsock plat_listen(uint32_t ip, uint16_t port, uint16_t *bound)
 {
-    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    /* what socket() does, by its Winsock name (GCC's -fanalyzer takes socket() for a POSIX
+       file descriptor and misreads the INVALID_SOCKET check) */
+    SOCKET s = WSASocketW(AF_INET, SOCK_STREAM, IPPROTO_TCP, NULL, 0, WSA_FLAG_OVERLAPPED);
     struct sockaddr_in a;
     int alen = sizeof a;
     BOOL excl = TRUE;
@@ -99,7 +101,9 @@ bsock plat_accept(bsock l, uint32_t *peer_ip)
 {
     struct sockaddr_in a;
     int alen = sizeof a;
-    SOCKET s = accept((SOCKET)l, (struct sockaddr *)&a, &alen);
+    SOCKET s;
+    memset(&a, 0, sizeof a);
+    s = WSAAccept((SOCKET)l, (struct sockaddr *)&a, &alen, NULL, 0); /* accept(), as WSASocketW above */
     if (s == INVALID_SOCKET) return BSOCK_BAD;
     SetHandleInformation((HANDLE)s, HANDLE_FLAG_INHERIT, 0);
     *peer_ip = a.sin_family == AF_INET ? ntohl(a.sin_addr.s_addr) : 0;
@@ -254,7 +258,7 @@ int plat_random(void *buf, size_t n)
 
 bfile plat_open_read(const char *path, uint64_t *size)
 {
-    wchar_t *w = wide(path);
+    WCHAR *w = wide(path);
     HANDLE h;
     LARGE_INTEGER sz;
     if (!w) return BFILE_BAD;
@@ -272,7 +276,7 @@ bfile plat_open_read(const char *path, uint64_t *size)
 
 bfile plat_create_excl(const char *path)
 {
-    wchar_t *w = wide(path);
+    WCHAR *w = wide(path);
     HANDLE h;
     if (!w) return BFILE_BAD;
     h = CreateFileW(w, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
@@ -303,7 +307,7 @@ void plat_close(bfile f) { CloseHandle((HANDLE)f); }
 
 int plat_remove(const char *path)
 {
-    wchar_t *w = wide(path);
+    WCHAR *w = wide(path);
     int ok;
     if (!w) return -1;
     ok = DeleteFileW(w);
@@ -313,7 +317,7 @@ int plat_remove(const char *path)
 
 int plat_rmdir(const char *path)
 {
-    wchar_t *w = wide(path);
+    WCHAR *w = wide(path);
     int ok;
     if (!w) return -1;
     ok = RemoveDirectoryW(w);
@@ -323,7 +327,7 @@ int plat_rmdir(const char *path)
 
 int plat_rename_noreplace(const char *from, const char *to)
 {
-    wchar_t *a = wide(from), *b = wide(to);
+    WCHAR *a = wide(from), *b = wide(to);
     int rc = -1;
     if (a && b) {
         if (MoveFileExW(a, b, 0)) rc = 0; /* without MOVEFILE_REPLACE_EXISTING: never replaces */
@@ -337,25 +341,62 @@ int plat_rename_noreplace(const char *from, const char *to)
     return rc;
 }
 
-int plat_mkdirs(const char *path)
+static int is_sep(WCHAR c) { return c == L'\\' || c == L'/'; }
+
+/* The root a path starts with, which is never created: "C:\", "C:", "\", "\\server\share\",
+   "\\?\C:\", "\\?\UNC\server\share\", "\\?\Volume{...}\" ("\\.\" likewise). 0 if relative. */
+static size_t root_len(const WCHAR *w)
 {
-    wchar_t *w = wide(path);
-    size_t i, n;
-    int rc = 0;
-    if (!w) return -1;
-    n = wcslen(w);
-    for (i = 1; i <= n && !rc; i++) {
-        wchar_t c = w[i];
-        if (c == L'\\' || c == L'/' || c == 0) {
-            DWORD attr;
-            if (i == 2 && w[1] == L':') continue; /* "C:" */
-            w[i] = 0;
-            attr = GetFileAttributesW(w);
-            if (attr == INVALID_FILE_ATTRIBUTES) {
-                if (!CreateDirectoryW(w, NULL) && GetLastError() != ERROR_ALREADY_EXISTS) rc = -1;
-            } else if (!(attr & FILE_ATTRIBUTE_DIRECTORY)) rc = -1;
-            w[i] = c;
+    size_t i;
+    int parts = 2;
+    if (is_sep(w[0]) && is_sep(w[1])) {
+        i = 2;
+        if ((w[2] == L'?' || w[2] == L'.') && is_sep(w[3])) {
+            i = 4;
+            if ((w[4] | 32) == L'u' && (w[5] | 32) == L'n' && (w[6] | 32) == L'c' && is_sep(w[7])) i = 8;
+            else if (w[4] && w[5] == L':') return is_sep(w[6]) ? 7 : 6;
+            else parts = 1;
         }
+        for (; parts; parts--) { /* server and share, or the volume */
+            while (w[i] && !is_sep(w[i])) i++;
+            if (w[i]) i++;
+        }
+        return i;
+    }
+    if (w[0] && w[1] == L':') return is_sep(w[2]) ? 3 : 2;
+    return is_sep(w[0]) ? 1 : 0;
+}
+
+int plat_ensure_dir(const char *dir)
+{
+    WCHAR *w = wide(dir);
+    size_t i, n, root;
+    DWORD a;
+    int rc = 0;
+    if (!w || !w[0]) {
+        free(w);
+        return -1;
+    }
+    a = GetFileAttributesW(w);
+    if (a != INVALID_FILE_ATTRIBUTES) { /* there already, or a file in the way */
+        free(w);
+        return (a & FILE_ATTRIBUTE_DIRECTORY) ? 0 : -1;
+    }
+    n = wcslen(w);
+    root = root_len(w);
+    while (n > root && n > 1 && is_sep(w[n - 1])) w[--n] = 0;
+    for (i = root ? root : 1; i <= n && !rc; i++) {
+        WCHAR c = w[i];
+        if ((c && !is_sep(c)) || is_sep(w[i - 1])) continue;
+        w[i] = 0;
+        /* ERROR_ALREADY_EXISTS: there already, made by someone else just now, or a file of
+           that name, which makes the next level or the final check fail */
+        if (!CreateDirectoryW(w, NULL) && GetLastError() != ERROR_ALREADY_EXISTS) rc = -1;
+        w[i] = c;
+    }
+    if (!rc) {
+        a = GetFileAttributesW(w);
+        rc = a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY) ? 0 : -1;
     }
     free(w);
     return rc;
@@ -363,7 +404,7 @@ int plat_mkdirs(const char *path)
 
 int plat_mkdir_private(const char *path)
 {
-    wchar_t *w = wide(path);
+    WCHAR *w = wide(path);
     int ok;
     if (!w) return -1;
     ok = CreateDirectoryW(w, NULL); /* fails with ERROR_ALREADY_EXISTS: never reuse a directory */
@@ -373,7 +414,7 @@ int plat_mkdir_private(const char *path)
 
 int plat_is_dir(const char *path)
 {
-    wchar_t *w = wide(path);
+    WCHAR *w = wide(path);
     DWORD a;
     if (!w) return 0;
     a = GetFileAttributesW(w);
@@ -383,7 +424,7 @@ int plat_is_dir(const char *path)
 
 int plat_file_size(const char *path, uint64_t *size)
 {
-    wchar_t *w = wide(path);
+    WCHAR *w = wide(path);
     WIN32_FILE_ATTRIBUTE_DATA d;
     int ok;
     if (!w) return -1;
@@ -395,9 +436,28 @@ int plat_file_size(const char *path, uint64_t *size)
     return 0;
 }
 
+int plat_file_kind(const char *path, uint64_t *size)
+{
+    WCHAR *w = wide(path);
+    WIN32_FILE_ATTRIBUTE_DATA d;
+    DWORD e;
+    if (!w) return PLAT_FILE_ERR;
+    if (!GetFileAttributesExW(w, GetFileExInfoStandard, &d)) {
+        e = GetLastError();
+        free(w);
+        return e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND ? PLAT_FILE_GONE : PLAT_FILE_ERR;
+    }
+    free(w);
+    /* a symbolic link or junction is a reparse point here: never followed */
+    if (d.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DEVICE))
+        return PLAT_FILE_OTHER;
+    *size = ((uint64_t)d.nFileSizeHigh << 32) | d.nFileSizeLow;
+    return PLAT_FILE_REG;
+}
+
 int plat_abspath(const char *in, char *out, size_t cap)
 {
-    wchar_t *w = wide(in), buf[4096];
+    WCHAR *w = wide(in), buf[4096];
     DWORD n;
     if (!w) return -1;
     n = GetFullPathNameW(w, 4096, buf, NULL);
@@ -408,7 +468,7 @@ int plat_abspath(const char *in, char *out, size_t cap)
 
 int plat_temp_dir(char *out, size_t cap)
 {
-    wchar_t buf[MAX_PATH + 2];
+    WCHAR buf[MAX_PATH + 2];
     DWORD n = GetTempPathW(MAX_PATH + 1, buf);
     if (!n || n > MAX_PATH) return -1;
     while (n > 3 && buf[n - 1] == L'\\') buf[--n] = 0;
@@ -417,7 +477,7 @@ int plat_temp_dir(char *out, size_t cap)
 
 int plat_downloads_dir(char *out, size_t cap)
 {
-    wchar_t buf[MAX_PATH + 16];
+    WCHAR buf[MAX_PATH + 16];
     DWORD n = GetEnvironmentVariableW(L"USERPROFILE", buf, MAX_PATH);
     if (!n || n >= MAX_PATH) return -1;
     wcscpy(buf + n, L"\\Downloads");
@@ -439,11 +499,11 @@ static int open_clipboard(void)
 int plat_clip_get(char **text, size_t *len)
 {
     HANDLE h;
-    const wchar_t *w;
+    const WCHAR *w;
     if (!IsClipboardFormatAvailable(CF_UNICODETEXT)) return 1;
     if (!open_clipboard()) return -1;
     h = GetClipboardData(CF_UNICODETEXT);
-    w = h ? (const wchar_t *)GlobalLock(h) : NULL;
+    w = h ? (const WCHAR *)GlobalLock(h) : NULL;
     if (!w) {
         CloseClipboard();
         return 1;
@@ -465,11 +525,11 @@ int plat_clip_set(const char *text, size_t len)
 {
     int n = MultiByteToWideChar(CP_UTF8, 0, text, (int)len, NULL, 0);
     HGLOBAL g;
-    wchar_t *w;
+    WCHAR *w;
     if (n < 0 || (len && !n)) return -1;
-    g = GlobalAlloc(GMEM_MOVEABLE, ((size_t)n + 1) * sizeof(wchar_t));
+    g = GlobalAlloc(GMEM_MOVEABLE, ((size_t)n + 1) * sizeof(WCHAR));
     if (!g) return -1;
-    w = (wchar_t *)GlobalLock(g);
+    w = (WCHAR *)GlobalLock(g);
     if (n) MultiByteToWideChar(CP_UTF8, 0, text, (int)len, w, n);
     w[n] = 0;
     GlobalUnlock(g);
@@ -502,7 +562,7 @@ static int is_msys_pty(HANDLE h)
         FILE_NAME_INFO info;
         char b[sizeof(FILE_NAME_INFO) + MAX_PATH * sizeof(WCHAR)];
     } u;
-    wchar_t name[MAX_PATH + 1];
+    WCHAR name[MAX_PATH + 1];
     size_t n;
     if (h == NULL || h == INVALID_HANDLE_VALUE || GetFileType(h) != FILE_TYPE_PIPE ||
         !GetFileInformationByHandleEx(h, FileNameInfo, &u, sizeof u))
@@ -566,7 +626,7 @@ int plat_can_auto_open(void)
 
 int plat_open_url(const char *url)
 {
-    wchar_t *w = wide(url);
+    WCHAR *w = wide(url);
     INT_PTR r;
     if (!w) return -1;
     r = (INT_PTR)ShellExecuteW(NULL, L"open", w, NULL, NULL, SW_SHOWNORMAL);
@@ -589,7 +649,7 @@ typedef struct {
 static BOOL CALLBACK add_cabinet(HWND h, LPARAM lp)
 {
     cabinets *l = (cabinets *)lp;
-    wchar_t cls[16];
+    WCHAR cls[16];
     if (l->n < CABINETS_MAX && IsWindowVisible(h) && GetClassNameW(h, cls, 16) == 13 && !wcscmp(cls, L"CabinetWClass"))
         l->h[l->n++] = h;
     return TRUE;
@@ -623,14 +683,14 @@ static void raise_window(HWND h)
 
 typedef struct {
     cabinets before;          /* the Explorer windows there before Explorer was started */
-    wchar_t folder[MAX_PATH]; /* the folder's name: the title of a window that shows it */
+    WCHAR folder[MAX_PATH]; /* the folder's name: the title of a window that shows it */
 } raise_job;
 
 /* An Explorer window titled with the folder's name ("inbox", "inbox - File Explorer"). */
-static HWND titled(const cabinets *l, const wchar_t *folder)
+static HWND titled(const cabinets *l, const WCHAR *folder)
 {
     size_t n = wcslen(folder);
-    wchar_t t[MAX_PATH];
+    WCHAR t[MAX_PATH];
     int i;
     for (i = 0; n && i < l->n; i++)
         if (GetWindowTextW(l->h[i], t, MAX_PATH) > 0 && !wcsncmp(t, folder, n) && (!t[n] || t[n] == L' '))
@@ -668,7 +728,7 @@ static void raise_new_cabinet(void *arg)
 static raise_job *raise_job_before(const char *dir)
 {
     raise_job *job = (raise_job *)malloc(sizeof *job);
-    wchar_t *w = wide(dir), *b, *e;
+    WCHAR *w = wide(dir), *b, *e;
     if (!job) {
         free(w);
         return NULL;
@@ -695,7 +755,7 @@ static void raise_later(raise_job *job, int started)
 
 int plat_open_dir(const char *dir)
 {
-    wchar_t *w = wide(dir);
+    WCHAR *w = wide(dir);
     INT_PTR r;
     DWORD a;
     raise_job *job;
@@ -715,7 +775,7 @@ int plat_open_dir(const char *dir)
 
 int plat_reveal_file(const char *path, const char *dir)
 {
-    wchar_t *w = wide(path), exe[MAX_PATH + 16], *cmd;
+    WCHAR *w = wide(path), exe[MAX_PATH + 16], *cmd;
     STARTUPINFOW si;
     PROCESS_INFORMATION pi;
     DWORD a;
@@ -730,7 +790,7 @@ int plat_reveal_file(const char *path, const char *dir)
         return -1;
     }
     wcscat(exe, L"\\explorer.exe");
-    cmd = (wchar_t *)malloc((wcslen(exe) + wcslen(w) + 16) * sizeof(wchar_t));
+    cmd = (WCHAR *)malloc((wcslen(exe) + wcslen(w) + 16) * sizeof(WCHAR));
     if (cmd) {
         /* explorer.exe itself, started directly (no cmd.exe): it selects the file, never runs it */
         wcscpy(cmd, L"\"");
@@ -781,12 +841,14 @@ void plat_args_utf8(int *argc, char ***argv)
     char **a;
     if (!w) return;
     a = (char **)calloc((size_t)n + 1, sizeof *a);
-    if (!a) return;
-    for (i = 0; i < n; i++) {
-        a[i] = narrow_alloc(w[i], -1, NULL);
-        if (!a[i]) return;
-    }
+    for (i = 0; a && i < n; i++)
+        if (!(a[i] = narrow_alloc(w[i], -1, NULL))) { /* out of memory: the C runtime's argv stays */
+            while (i--) free(a[i]);
+            free(a);
+            a = NULL;
+        }
     LocalFree(w);
+    if (!a) return;
     *argc = n;
     *argv = a;
 }

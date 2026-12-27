@@ -2,11 +2,13 @@
 """Static audit gates of acuens/beam (./build.sh audit). Standard library only.
 
     audit.py --wasm build/beam_crypto.wasm   size, sections, imports, exports, memory
-    audit.py --web web                       CSP, no inline code, no outside resources, type and colours
+    audit.py --web web                       CSP, no inline code, no outside resources, theme.js, type and colours
+    audit.py --workflows .github/workflows   started by hand, pinned actions, Linux + Windows, macOS optional
     audit.py --privacy .                     personal paths, tokens, keys and e-mail addresses in files, git
                                              objects and commits; commit identity; file modes
 """
 import argparse
+import gzip
 import os
 import re
 import subprocess
@@ -89,13 +91,18 @@ def css_block(css, selector):
 
 
 def audit_web(d):
-    names = ("index.html", "style.css", "app.js", "icon.svg")
+    names = ("index.html", "style.css", "theme.js", "app.js", "icon.svg")
     text = {}
     for n in names:
         with open(os.path.join(d, n), encoding="utf-8") as f:
             text[n] = f.read()
         check("\r" not in text[n], f"{n}: LF line endings")
-    html, css, js = text["index.html"], text["style.css"], text["app.js"]
+    html, css, js, theme = text["index.html"], text["style.css"], text["app.js"], text["theme.js"]
+    # every file of web/ is served (tools/pack_web.py ASSETS), and nothing else is
+    pack = open(os.path.join(os.path.dirname(os.path.abspath(d)), "tools", "pack_web.py"), encoding="utf-8").read()
+    served = set(re.findall(r'\("/[^"]*", "web/([^"]+)", "', pack))
+    check(served == set(names), f"pack_web.py serves exactly web/{sorted(names)}: {sorted(served)}")
+    check('("/theme.js", "web/theme.js", "text/javascript; charset=utf-8")' in pack, "/theme.js served as text/javascript")
 
     m = re.search(r'<meta http-equiv="Content-Security-Policy" content="([^"]*)">', html)
     check(m is not None and m.group(1) == CSP, "index.html: the CSP is exactly the required policy")
@@ -110,9 +117,28 @@ def audit_web(d):
     check(html.index("Content-Security-Policy") < min(html.index("<link"), html.index("<script")), "CSP before any resource")
     for bad in ("unsafe-inline", "'unsafe-eval'", "unsafe-hashes", "strict-dynamic"):
         check(bad not in html, f"index.html contains {bad}")
-    for m in re.finditer(r"<script\b([^>]*)>(.*?)</script>", html, re.S):
-        check('src="app.js"' in m.group(1) and not m.group(2).strip(), "no inline <script>")
-    check(len(re.findall(r"<script\b", html)) == 1, "one script, app.js")
+    scripts = re.findall(r"<script\b([^>]*)>(.*?)</script>", html, re.S)
+    for attrs, body in scripts:
+        check(not body.strip(), "no inline <script>")
+    check([a.strip() for a, _ in scripts] == ['src="theme.js"', 'src="app.js" defer'] and len(re.findall(r"<script\b", html)) == 2,
+          f"two scripts: theme.js (synchronous: no defer, no async) then app.js (defer): {scripts}")
+    head = html[:html.index("</head>")]
+    check(head.index('<link rel="stylesheet" href="style.css">') < head.index('<script src="theme.js"></script>') <
+          head.index('<script src="app.js" defer></script>'), "theme.js right after the stylesheet, before app.js, in <head>")
+    # theme.js: acuens.dev's theme script (?theme= first, then localStorage acuens_card_theme,
+    # anything but "dark" is light; data-theme and no-anim set before the first paint, nothing
+    # on an error), written in one line so that it stays under 200 bytes gzip'd. Its own
+    # block scope (let inside try): no global names that app.js could collide with.
+    want_theme = ("try{let t=new URLSearchParams(location.search).get('theme')||localStorage.getItem('acuens_card_theme'),"
+                  "d=document.documentElement;d.setAttribute('data-theme',t==='dark'?t:'light');"
+                  "d.classList.add('no-anim')}catch(_){}\n")
+    check(theme == want_theme, "theme.js is the acuens.dev theme script, in one line")
+    theme_gz = len(gzip.compress(theme.encode(), compresslevel=9, mtime=0))
+    check(theme_gz < 200, f"theme.js gzip -9: {theme_gz} bytes, under 200")
+    check("requestAnimationFrame(() => requestAnimationFrame(() => document.documentElement.classList.remove('no-anim')));" in js,
+          "app.js lifts no-anim two frames after its first render")
+    check("location.hash =" not in js and "history." not in js and "location.replace" not in js and "location.assign" not in js,
+          "app.js never rewrites the URL: the #k=...&host=... fragment stays as it was opened")
     check(re.search(r"<[^>]*\son[a-z]+\s*=", html, re.I) is None, "no on* event attributes")
     check(re.search(r"<[^>]*\sstyle\s*=", html, re.I) is None and "<style" not in html, "no inline style")
     check(re.search(r"\beval\s*\(|new Function|innerHTML|outerHTML|insertAdjacentHTML|document\.write", js) is None,
@@ -134,10 +160,15 @@ def audit_web(d):
     check("url(" not in css, "style.css: no url() resources (fonts come from local() only)")
     check(re.search(r"\bfetch\(\s*['\"`](?!/api/|beam_crypto\.wasm)", js) is None, "app.js: fetch only /api/ and the WASM")
     for ref in re.findall(r'\s(?:src|href)="([^"#:]+)"', html):
-        check(ref in ("style.css", "app.js", "icon.svg"), f"index.html references {ref}")
+        check(ref in ("style.css", "theme.js", "app.js", "icon.svg"), f"index.html references {ref}")
 
-    # type and colours, as on acuens.github.io
-    check(re.search(r"html\s*\{\s*font-synthesis:\s*none;\s*\}", css) is not None, "html { font-synthesis: none; }")
+    # type and colours, as on acuens.github.io; the root painted in the theme's page colour
+    check(re.search(r"\nhtml\s*\{\s*font-synthesis:\s*none;\s*background:\s*var\(--page-bg\);\s*color-scheme:\s*light;\s*\}", css)
+          is not None, "html { font-synthesis: none; background: var(--page-bg); color-scheme: light; }")
+    check(re.search(r'\nhtml\[data-theme="dark"\]\s*\{\s*color-scheme:\s*dark;\s*\}', css) is not None,
+          'html[data-theme="dark"] { color-scheme: dark; }')
+    check(re.search(r"\nhtml\.no-anim,\s*html\.no-anim \*\s*\{\s*transition:\s*none !important;\s*\}", css) is not None,
+          "html.no-anim, html.no-anim * { transition: none !important; }")
     check(re.search(r"button,\s*input,\s*select,\s*textarea\s*\{\s*font-family:\s*inherit;\s*\}", css) is not None,
           "form controls inherit the font")
     check("local('LXGW WenKai GB Screen')" in css and "local('霞鹜文楷 GB 屏幕阅读版')" in css, "WenKai from local() only")
@@ -169,7 +200,8 @@ def audit_web(d):
     check(zh == en and len(zh) > 40, f"zh and en strings: {sorted(zh ^ en)}")
     check({"secProtects", "secLimits", "plainBanner", "directLabel"} <= zh, "security notes in both languages")
     check('data-t="secProtects"' in html and 'data-t="secLimits"' in html, "the page shows both security notes")
-    print(f"audit web: exact CSP, 0 inline script/style/handlers, 0 outside resources, WenKai via local() only, "
+    print(f"audit web: exact CSP, 0 inline script/style/handlers, 0 outside resources, theme.js synchronous before "
+          f"app.js ({theme_gz} bytes gzip'd), WenKai via local() only, "
           f"acuens.github.io colours (light and dark), localStorage keys, {len(zh)} strings in zh and en ({checks} checks)")
 
 
@@ -261,21 +293,59 @@ def audit_workflows(d):
         check("persist-credentials: false" in y, f"{name}: checkout without persisted credentials")
     check(re.search(r"^permissions:\n  contents: read", ci, re.M) is not None, "ci.yml: contents: read")
     check(re.search(r"^permissions: \{\}", rel, re.M) is not None, "release.yml: no default permissions")
-    check(re.search(r"all_platforms:\n(?:.*\n)*?\s+default: false", ci) is not None, "ci.yml: all_platforms defaults to false")
     for os_ in ("ubuntu-24.04", "macos-26", "windows-latest"):
         check(os_ in ci and os_ in rel, f"runner {os_}")
+
+    def jobs(y):
+        """name -> body of each job under jobs:"""
+        body = y.split("\njobs:\n", 1)[1]
+        parts = re.split(r"^  ([\w-]+):\n", body, flags=re.M)
+        return dict(zip(parts[1::2], parts[2::2]))
+
+    # Linux and Windows by default; macOS only when asked for (include_macos, false by
+    # default), in a job of its own that may fail without blocking anything
+    for name, y in (("ci.yml", ci), ("release.yml", rel)):
+        check(re.search(r"\n      include_macos:\n(?:        .*\n)*?        type: boolean\n        default: false\n", y) is not None,
+              f"{name}: input include_macos, boolean, false by default")
+        check("all_platforms" not in y, f"{name}: no all_platforms input")
+        js = jobs(y)
+        mac = [n for n, b in js.items() if "macos-26" in b]
+        check(len(mac) == 1 and "if: ${{ inputs.include_macos }}" in js[mac[0]] and "continue-on-error: true" in js[mac[0]],
+              f"{name}: macos-26 only in one job, run if include_macos, continue-on-error: {mac}")
+        check(all("continue-on-error" not in b for n, b in js.items() if n not in mac), f"{name}: no other job may fail")
+        check(all("macos" not in b for n, b in js.items() if n not in mac and n != "publish"),
+              f"{name}: no default job builds for macOS")
+        win = [n for n, b in js.items() if "windows-latest" in b]
+        check(len(win) == 1 and "if:" not in js[win[0]].split("steps:")[0], f"{name}: Windows runs by default: {win}")
+        # SCAR-048: clang on Windows always with the lld of the same release
+        wb = js[win[0]]
+        check("mingw-w64-ucrt-x86_64-clang" in wb and '[ -x /c/msys64/ucrt64/bin/ld.lld.exe ] || pkgs="$pkgs mingw-w64-ucrt-x86_64-lld"' in wb,
+              f"{name}: Windows installs clang with mingw-w64-ucrt-x86_64-lld")
+    cj = jobs(ci)
+    check("CC: clang" in cj["windows"] and cj["windows"].count("./build.sh audit cli") == 2,
+          "ci.yml: Windows builds, tests and audits with GCC and with Clang")
+    check('[ "$cv" = "$lv" ]' in cj["windows"], "ci.yml: clang and ld.lld of the same major version")
     check(re.search(r"dry_run:\n(?:.*\n)*?\s+default: true", rel) is not None, "release.yml: dry_run defaults to true")
     check(r"^v[0-9]+\.[0-9]+\.[0-9]+$" in rel, "release.yml: the tag is checked")
-    check("needs: [build-wasm, build-cli]" in rel and "contents: write" in rel.split("publish:")[1], "a separate publish job")
+    rj = jobs(rel)
+    pub = rj.get("publish", "")
+    check("needs: [build-wasm, build-cli, build-macos]" in pub and "contents: write" in pub, "a separate publish job")
+    check("if: ${{ !cancelled() && needs.build-wasm.result == 'success' && needs.build-cli.result == 'success' }}" in pub,
+          "publish runs after build-wasm and build-cli succeed, with or without macOS")
     check(rel.count("contents: write") == 1, "only publish may write")
-    check("actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2" in rel, "SLSA attestation pinned to v4.2.2")
+    check("actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2" in pub, "SLSA attestation pinned to v4.2.2")
+    att = pub[pub.index("Build provenance attestation"):pub.index("actions/attest-build-provenance@")]
+    check("if: ${{ !inputs.dry_run && !github.event.repository.private }}" in att,
+          "attestation (Rekor) guarded by !inputs.dry_run && !github.event.repository.private alone")
     for f in ("beam-$TAG-linux-x86_64", "beam-$TAG-macos-arm64", "beam-$TAG-windows-x86_64.exe", "SHA256SUMS.txt", "acuens-release.json"):
-        check(f in rel, f"release asset {f}")
+        check(f in pub, f"release asset {f}")
+    check('if [ -f "beam-$TAG-macos-arm64" ]; then' in pub, "the macOS program is released only when it was built")
     for k in ('"name"', '"version"', '"tag"', '"commit"', '"license"', '"homepage"', '"repository"', '"artifacts"'):
-        check(k in rel, f"acuens-release.json field {k}")
+        check(k in pub, f"acuens-release.json field {k}")
     print("audit workflows: ci.yml and release.yml start only by hand (workflow_dispatch), actions pinned to commits, "
-          "ubuntu-24.04 / macos-26 / windows-latest, artifacts kept 1 day, separate publish job with SLSA attestation "
-          "and acuens-release.json")
+          "Linux and Windows by default (Windows with GCC and Clang + lld of the same release), macos-26 only with "
+          "include_macos and never blocking, artifacts kept 1 day, separate publish job with SLSA attestation "
+          "(public repositories) and acuens-release.json")
 
 
 def main():

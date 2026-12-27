@@ -14,7 +14,11 @@
    console: refusals (no auth, wrong key, replay, stale clock, host calls from
    elsewhere, forged tags, path traversal), uploads and downloads checked by SHA-256,
    texts both ways, the QR codes it prints (on a pipe and, in colour, on a terminal)
-   and serves, when it opens the console in the browser by itself, then stop and cleanup.
+   and serves, when it opens the console in the browser by itself, then stop and cleanup;
+   texts and received files deleted (msg_ids, console only, busy, changed, links and
+   folders untouched), files and the whole inbox deleted on disk while it runs (the list
+   follows within 2 s, the inbox made again, a regular file in its place untouched, an
+   upload cut short), --sanitized for builds with ASan, UBSan and LSan.
 """
 import argparse
 import atexit
@@ -43,6 +47,7 @@ import qr_decode  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 checks = 0
+SANITIZED = False  # --sanitized: beam built with ASan, UBSan and LSan (build.sh SANITIZE=1)
 
 
 def check(cond, msg):
@@ -520,7 +525,9 @@ def check_previews(b, phone, host, inbox):
     for name in others:
         os.unlink(os.path.join(inbox, name))
     st, _, body = host.req("POST", f"/api/host/in/{ids['notes.txt']}/reveal")
-    check(st == 410 and json.loads(body)["err"] == "file", "reveal of a file deleted on disk: 410 file")
+    # within the second before reap: 410 gone, and the entry leaves the list at once; after: 404
+    check((st, json.loads(body)["err"]) in ((410, "gone"), (404, "file")), f"reveal of a file deleted on disk: 410 gone ({st})")
+    check(ids["notes.txt"] not in {f["id"] for f in host.state()["in"]}, "a reveal that finds the file gone drops its entry")
     st, _, body = phone.req("GET", f"/api/host/in/{ids['pixel.png']}")
     check(st == 403 and json.loads(body)["err"] == "host", "a phone reading a received file: 403 host")
     check(phone.raw("GET", f"/api/host/in/{ids['pixel.png']}")[0] == 401, "without authentication: 401")
@@ -530,11 +537,11 @@ def check_previews(b, phone, host, inbox):
     check(host.req("GET", "/api/host/in/999999")[0] == 404, "unknown received file: 404")
     os.unlink(os.path.join(inbox, "pixel.png"))
     st, _, body = host.req("GET", f"/api/host/in/{ids['pixel.png']}")
-    check(st == 410 and json.loads(body)["err"] == "file", "received file deleted on disk: 410 file")
+    check((st, json.loads(body)["err"]) in ((410, "gone"), (404, "file")), f"received file deleted on disk: 410 gone ({st})")
     for name in ("drawing.svg", "PHOTO.JPEG"):
         os.unlink(os.path.join(inbox, name))
     print("e2e: console previews: PNG, JPEG, MP4, MP3, PDF and text inline with their types (same bytes); HTML, SVG "
-          "and .bin only as attachments; 403 for phones, 410 once deleted on disk; inbox/open and reveal refused to "
+          "and .bin only as attachments; 403 for phones, 410 gone once deleted on disk; inbox/open and reveal refused to "
           "phones, reveal 404 / 410")
 
 
@@ -595,6 +602,323 @@ def check_out_sync(exe, tmp):
     print(f"e2e: removed on the console: the waiting long poll answered in {removed_secs:.2f} s, ticket revoked; "
           f"deleted on disk: the phone's list emptied in {box['secs']:.2f} s (reap runs every second), ver increased, "
           f"ticket revoked")
+
+
+def send_text(client, text):
+    st, _, body = client.req("POST", "/api/msg", client.seal(R.KIND_TEXT, text.encode()))
+    check(st == 200, f"text {text!r} accepted")
+    return json.loads(body)["id"]
+
+
+def poll_until(client, cond, timeout):
+    """Long polls as the page does (each answer when ver changes) until cond(state): the
+    seconds it took, or None past the timeout."""
+    t0 = time.time()
+    s = client.state()
+    while not cond(s):
+        if time.time() - t0 > timeout:
+            return None
+        s = client.state(s["ver"], 0xFFFFFFFF)
+    return time.time() - t0
+
+
+def waiting_poll(port, K, H, ver, since=0xFFFFFFFF):
+    """A long poll started now and left waiting on the server: (thread, box with state and time)."""
+    box = {}
+    poller = Client(port, K, H=H)
+    th = threading.Thread(target=lambda: box.update(state=poller.state(ver, since), t=time.time()))
+    th.start()
+    time.sleep(0.4)
+    return th, box
+
+
+def make_link(link, target_file, target_dir):
+    """A symbolic link at `link` to target_file, or on Windows without the right to make one,
+    a directory junction to target_dir. Its kind, or None."""
+    try:
+        os.symlink(target_file, link)
+        return "symbolic link"
+    except (OSError, NotImplementedError):
+        if os.name != "nt":
+            return None
+    r = subprocess.run(["cmd", "/c", "mklink", "/J", link, target_dir], capture_output=True)
+    return "junction" if r.returncode == 0 and os.path.isdir(link) else None
+
+
+def check_msg_delete(exe, tmp):
+    """POST /api/msg/<id>/del from either side: the message leaves every list (msg_ids), a
+    waiting long poll answers at once, ids keep growing after a deletion."""
+    inbox = os.path.join(tmp, "inbox-msgdel")
+    os.mkdir(inbox)
+    b = Beam(exe, ["--bind", "127.0.0.1", "--no-open", "-o", inbox], tmp)
+    phone = Client(b.port, b.K)
+    host = Client(b.port, b.K, H=b.H)
+    a, pc, c = send_text(phone, "phone 1"), send_text(host, "console 1"), send_text(phone, "phone 2")
+    s = phone.state()
+    check(s["msg_ids"] == [a, pc, c] and [m["id"] for m in s["msgs"]] == [a, pc, c], f"state.msg_ids lists every message: {s.get('msg_ids')}")
+    check(host.state()["msg_ids"] == [a, pc, c], "the console gets the same msg_ids")
+    # refused, deleting nothing
+    check(phone.raw("POST", f"/api/msg/{a}/del")[0] == 401, "deleting a message without authentication: 401")
+    check(Client(b.port, b.K, key_override=os.urandom(32)).req("POST", f"/api/msg/{a}/del")[0] == 401, "with another key: 401")
+    for bad in ("0", "abc", "-1", "1x", "99999999999", ""):
+        st, _, body = phone.req("POST", f"/api/msg/{bad}/del")
+        check(st == 400 and json.loads(body)["err"] == "bad", f"/api/msg/{bad}/del: 400 bad (got {st})")
+    check(phone.req("GET", f"/api/msg/{a}/del")[0] == 404 and phone.req("POST", f"/api/msg/{a}")[0] == 404, "POST .../del only")
+    check(phone.state()["msg_ids"] == [a, pc, c], "refused deletions delete nothing")
+    # the phone deletes the console's message while a long poll waits
+    th, box = waiting_poll(b.port, b.K, None, phone.state()["ver"])
+    t0 = time.time()
+    st, _, body = phone.req("POST", f"/api/msg/{pc}/del")
+    check(st == 200 and json.loads(body) == {"ok": 1}, "the phone deletes the console's message: 200 {\"ok\":1}")
+    th.join(10)
+    secs = box["t"] - t0 if "t" in box else 99
+    check("state" in box and box["state"]["msg_ids"] == [a, c] and secs < 3, f"the waiting long poll answers at once without it ({secs:.2f} s)")
+    # the console deletes the phone's message; once more from either side: 404 gone
+    st, _, body = host.req("POST", f"/api/msg/{a}/del")
+    check(st == 200 and json.loads(body) == {"ok": 1}, "the console deletes the phone's message: 200")
+    for who, cl in (("phone", phone), ("console", host)):
+        st, _, body = cl.req("POST", f"/api/msg/{a}/del")
+        check(st == 404 and json.loads(body)["err"] == "gone", f"deleted again, from the {who}: 404 gone")
+    check(phone.req("POST", "/api/msg/424242/del")[0] == 404, "a message that never existed: 404")
+    s = host.state()
+    check(s["msg_ids"] == [c] and [m["id"] for m in s["msgs"]] == [c], "only the remaining message is listed")
+    check(host.req("POST", f"/api/host/clip/set/{a}")[0] == 410, "a deleted message cannot go to the clipboard: 410")
+    # the newest deleted: the next id is still larger, so a client's m= stays right
+    check(phone.req("POST", f"/api/msg/{c}/del")[0] == 200 and phone.state()["msg_ids"] == [], "the last message deleted: msg_ids []")
+    d = send_text(host, "after the deletions")
+    s = phone.state(0, c)
+    check(d > c and s["msg_ids"] == [d] and [m["id"] for m in s["msgs"]] == [d],
+          f"the next message gets id {d} > {c}; a client at m={c} receives it")
+    host.req("POST", "/api/host/stop")
+    code, log = b.wait()
+    check(code == 0 and f"text #{pc} deleted from the phone" in log and f"text #{a} deleted from the console" in log,
+          "exit 0, a log line for each deletion")
+    print(f"e2e: message deletion: either side deletes any message (200), again 404 gone, ids 0 / abc / -1 / 1x / "
+          f"too large 400 bad, 401 without or with a wrong key; msg_ids follows, the waiting long poll answered in "
+          f"{secs:.2f} s; ids keep growing after the last one is deleted ({c} -> {d})")
+
+
+def check_in_delete(exe, tmp):
+    """POST /api/host/in/<id>/del: console only; deletes a received file that is still the
+    one received, never a file changed since, a link's target or a folder."""
+    inbox = os.path.join(tmp, "inbox-indel")
+    outside = os.path.join(tmp, "outside-indel")
+    os.mkdir(inbox)
+    os.mkdir(outside)
+    b = Beam(exe, ["--bind", "127.0.0.1", "--no-open", "-o", inbox], tmp)
+    phone = Client(b.port, b.K)
+    host = Client(b.port, b.K, H=b.H)
+
+    def up(name, data):
+        st, j = phone.upload(name, data)
+        check(st == 200 and j.get("done") == 1, f"upload {name}")
+        return next(f["id"] for f in reversed(host.state()["in"]) if f["name"] == name and f["st"] == "ok")
+
+    def listed():
+        return {f["id"] for f in host.state()["in"]}
+
+    fid = up("delete-me.jpg", os.urandom(3000))
+    path = os.path.join(inbox, "delete-me.jpg")
+    # refused: no authentication, a phone (the session key but no console token), a forged token
+    check(phone.raw("POST", f"/api/host/in/{fid}/del")[0] == 401, "deleting a received file without authentication: 401")
+    st, _, body = phone.req("POST", f"/api/host/in/{fid}/del")
+    check(st == 403 and json.loads(body)["err"] == "host", "a phone (session key, no X-Beam-Host) deleting a received file: 403 host")
+    check(Client(b.port, b.K, H=R.b64url(os.urandom(16))).req("POST", f"/api/host/in/{fid}/del")[0] == 403, "a forged console token: 403")
+    if can_bind("127.0.0.2"):
+        check(Client(b.port, b.K, H=b.H, source=("127.0.0.2", 0)).req("POST", f"/api/host/in/{fid}/del")[0] == 403,
+              "the console token from another address: 403")
+    check(os.path.exists(path) and fid in listed(), "refused deletions touch neither the disk nor the list")
+    st, _, body = host.req("POST", "/api/host/in/999999/del")
+    check(st == 404 and json.loads(body)["err"] == "gone", "an unknown received file: 404 gone")
+    check(host.req("GET", f"/api/host/in/{fid}/del")[0] == 404, "delete is POST only")
+    # the console deletes it: off the disk and the list; a waiting console long poll answers at once
+    th, box = waiting_poll(b.port, b.K, b.H, host.state()["ver"])
+    t0 = time.time()
+    st, _, body = host.req("POST", f"/api/host/in/{fid}/del")
+    check(st == 200 and json.loads(body) == {"ok": 1}, "the console deletes a received file: 200 {\"ok\":1}")
+    th.join(10)
+    secs = box["t"] - t0 if "t" in box else 99
+    check(not os.path.exists(path), "the file is gone from the inbox")
+    check("state" in box and fid not in {f["id"] for f in box["state"]["in"]} and secs < 3,
+          f"a waiting console long poll answers at once without it ({secs:.2f} s)")
+    st, _, body = host.req("POST", f"/api/host/in/{fid}/del")
+    check(st == 404 and json.loads(body)["err"] == "gone", "deleted again: 404 gone")
+    # an upload in progress: 409 busy, its .part untouched
+    salt = os.urandom(4)
+    st, _, body = phone.req("POST", "/api/up", phone.seal(R.KIND_UPLOAD, struct.pack("<Q", 2 * R.CHUNK) + salt + b"busy.bin"))
+    sid = json.loads(body)["stream"]
+    rid = next(f["id"] for f in host.state()["in"] if f["name"] == "busy.bin" and f["st"] == "recv")
+    parts = [f for f in inbox_files(inbox) if f.endswith(".part")]
+    st, _, body = host.req("POST", f"/api/host/in/{rid}/del")
+    check(st == 409 and json.loads(body)["err"] == "busy", "an upload in progress: 409 busy")
+    check(parts and [f for f in inbox_files(inbox) if f.endswith(".part")] == parts and rid in listed(), "its .part file and entry stay")
+    check(phone.req("POST", f"/api/up/{sid}/cancel")[0] == 200, "the upload cancelled")
+    # failed entries (the .part already deleted): removed from the list in one call
+    st, _ = phone.upload("tampered.bin", os.urandom(500), tamper=(0, lambda f: f[:-1] + bytes([f[-1] ^ 1])))
+    fails = [f["id"] for f in host.state()["in"] if f["st"] == "fail"]
+    check(st == 400 and len(fails) == 2, f"two failed entries (cancelled, tampered): {fails}")
+    for x in fails:
+        st, _, body = host.req("POST", f"/api/host/in/{x}/del")
+        check(st == 200 and json.loads(body) == {"ok": 1}, "a failed entry: removed, 200")
+    check(not any(f["st"] == "fail" for f in host.state()["in"]), "no failed entry left")
+    # changed by hand since it was received (another size): 409 changed, kept on disk and listed
+    cid = up("edited.txt", b"as received\n")
+    cpath = os.path.join(inbox, "edited.txt")
+    with open(cpath, "ab") as f:
+        f.write(b"and edited by hand\n")
+    st, _, body = host.req("POST", f"/api/host/in/{cid}/del")
+    check(st == 409 and json.loads(body)["err"] == "changed", "a file changed on disk since: 409 changed")
+    check(open(cpath, "rb").read() == b"as received\nand edited by hand\n" and cid in listed(), "the edited file is kept, byte for byte, and listed")
+    st, _, body = host.req("GET", f"/api/host/in/{cid}")
+    check(st == 410 and json.loads(body)["err"] == "changed" and cid in listed(), "its preview: 410 changed, still listed")
+    # replaced by a link to a file elsewhere: removed from the list, the link and its target untouched
+    target = os.path.join(outside, "precious.txt")
+    open(target, "wb").write(b"not beam's to delete\n")
+    lid = up("link-me.txt", b"0123456789")
+    lpath = os.path.join(inbox, "link-me.txt")
+    os.unlink(lpath)
+    kind = make_link(lpath, target, outside)
+    link_note = "no symbolic link or junction can be made here"
+    if kind:
+        st, _, body = host.req("POST", f"/api/host/in/{lid}/del")
+        j = json.loads(body)
+        # the delete call or, if it came first, the one-second scan: either never touches the disk
+        check((st, j) in ((200, {"ok": 1, "missing": 1}), (404, {"err": "gone"})),
+              f"a received file replaced by a {kind}: off the list only ({st} {j})")
+        check(os.path.lexists(lpath) and open(target, "rb").read() == b"not beam's to delete\n" and lid not in listed(),
+              f"the {kind} and its target are untouched")
+        if kind == "junction":
+            os.rmdir(lpath)  # removes the junction itself
+        else:
+            os.unlink(lpath)
+        link_note = f"a {kind} in its place: off the list, link and target untouched"
+    # replaced by a folder: off the list, the folder untouched
+    did = up("folder-me.txt", b"x")
+    dpath = os.path.join(inbox, "folder-me.txt")
+    os.unlink(dpath)
+    os.mkdir(dpath)
+    open(os.path.join(dpath, "inner.txt"), "wb").write(b"inner")
+    st, _, body = host.req("POST", f"/api/host/in/{did}/del")
+    check((st, json.loads(body)) in ((200, {"ok": 1, "missing": 1}), (404, {"err": "gone"})), f"a folder in its place: off the list only ({st})")
+    check(open(os.path.join(dpath, "inner.txt"), "rb").read() == b"inner" and did not in listed(), "the folder is untouched")
+    host.req("POST", "/api/host/stop")
+    code, log = b.wait()
+    check(code == 0 and "del   delete-me.jpg: deleted from the inbox" in log and "del   edited.txt: changed on disk" in log,
+          "exit 0, log lines for the deletions")
+    print(f"e2e: received-file deletion: console only (401, 403 for a phone, a forged token and another address), "
+          f"deleted from disk and list (long poll {secs:.2f} s), again 404 gone; in progress 409 busy; failed entries "
+          f"removed; changed by hand 409 changed and kept; {link_note}; a folder in its place untouched")
+
+
+def check_inbox_gone(exe, tmp):
+    """Received files deleted by hand, and the whole inbox deleted, while beam runs: the list
+    follows within a second, the next upload (or Open folder) makes the inbox again, a regular
+    file in its place is never touched, an upload cut by it fails cleanly."""
+    parent = os.path.join(tmp, "inbox-gone")
+    inbox = os.path.join(parent, "beam")
+    os.makedirs(inbox)
+    env, opened = None, None
+    if os.name != "nt":  # Open folder for real, with a fake file manager found on PATH
+        bindir = os.path.join(tmp, "fake-opener-inbox")
+        os.mkdir(bindir)
+        opened = os.path.join(tmp, "opened-inbox.txt")
+        opener = os.path.join(bindir, "open" if sys.platform == "darwin" else "xdg-open")
+        with open(opener, "w") as f:
+            f.write('#!/bin/sh\nprintf "%s\\n" "$1" >> "$BEAM_E2E_OPENED"\n')
+        os.chmod(opener, 0o755)
+        env = dict(os.environ, PATH=bindir + os.pathsep + os.environ.get("PATH", ""), BEAM_E2E_OPENED=opened)
+    b = Beam(exe, ["--bind", "127.0.0.1", "--no-open", "-o", inbox], tmp, env=env)
+    phone = Client(b.port, b.K)
+    host = Client(b.port, b.K, H=b.H)
+
+    def up(name, data):
+        st, j = phone.upload(name, data)
+        check(st == 200 and j.get("done") == 1, f"upload {name}: {st} {j}")
+        return next(f["id"] for f in reversed(host.state()["in"]) if f["name"] == name and f["st"] == "ok")
+
+    def oks(s):
+        return {f["id"] for f in s["in"] if f["st"] == "ok"}
+
+    # 1. one of two files deleted by hand: off the list within 2 s, the other stays
+    keep, gone = up("keep.bin", os.urandom(2000)), up("remove-by-hand.bin", os.urandom(2000))
+    os.unlink(os.path.join(inbox, "remove-by-hand.bin"))
+    one = poll_until(host, lambda s: oks(s) == {keep}, 2.0)
+    check(one is not None, "a file deleted by hand leaves the console's list within 2 s, the other stays")
+    # 2. asked for before the next scan: 410 gone, and the entry dropped by that very call
+    instant = None
+    for attempt in range(6):
+        x = up(f"instant-{attempt}.bin", b"instant")
+        os.unlink(os.path.join(inbox, f"instant-{attempt}.bin"))
+        st, _, body = host.req("GET", f"/api/host/in/{x}")
+        if st == 410:
+            check(json.loads(body)["err"] == "gone" and x not in oks(host.state()), "GET right after: 410 gone, the entry already off the list")
+            instant = attempt + 1
+            break
+        check(st == 404, f"the scan came first: 404 ({st})")
+    check(instant is not None, "a preview of a file just deleted answers 410 gone and drops it at once")
+    # 3. the whole inbox deleted, with its parent folder: the list empties within 2 s, beam carries on
+    up("photo-a.jpg", os.urandom(4000))
+    up("photo-b.jpg", os.urandom(4000))
+    check(len(oks(host.state())) == 3, "three received files listed")
+    shutil.rmtree(parent)
+    emptied = poll_until(host, lambda s: not oks(s), 2.0)
+    check(emptied is not None, "the whole inbox deleted: the console's list empties within 2 s")
+    check(phone.state()["ver"] > 0, "beam keeps serving with its inbox gone")
+    # 4. the next upload makes the inbox (and its parent) again and lands intact
+    data = os.urandom(R.CHUNK + 777)
+    up("after-rmtree.bin", data)
+    check(os.path.isdir(inbox) and hashlib.sha256(open(os.path.join(inbox, "after-rmtree.bin"), "rb").read()).digest() ==
+          hashlib.sha256(data).digest(), "the next upload makes the inbox again: SHA-256 equal (2 chunks)")
+    # 5. deleted again, then Open folder: made again first, then shown
+    shutil.rmtree(parent)
+    if opened:
+        st, _, body = host.req("POST", "/api/host/inbox/open")
+        wait_for(lambda: os.path.exists(opened) and open(opened).read().endswith("\n"), "the file manager is asked", 5)
+        check(st == 200 and os.path.isdir(inbox) and open(opened).read().split() == [os.path.realpath(inbox)],
+              f"Open folder with the inbox deleted: made again, then shown (200, {open(opened).read().split()})")
+        open_note = "Open folder made it again and showed it (fake file manager)"
+    else:  # Windows: a real Explorer window would open on the desktop; the upload path made it again above
+        up("again.bin", b"again")
+        check(os.path.isdir(inbox), "deleted again: the next upload makes it again")
+        open_note = "Open folder not run here (it would open an Explorer window), its refusal below is"
+    # 6. a regular file where the inbox was: uploads and Open folder fail cleanly, the file stays as it is
+    shutil.rmtree(inbox)
+    note = b"the user's own note, named like the inbox\n"
+    open(inbox, "wb").write(note)
+    st, _, body = phone.req("POST", "/api/up", phone.seal(R.KIND_UPLOAD, struct.pack("<Q", 10) + os.urandom(4) + b"x.bin"))
+    check(st == 507 and json.loads(body)["err"] == "inbox", f"an upload with a file in the inbox's place: 507 inbox ({st})")
+    st, _, body = host.req("POST", "/api/host/inbox/open")
+    check(st == 500 and json.loads(body)["err"] == "inbox", f"Open folder with a file in its place: 500 inbox ({st})")
+    check(open(inbox, "rb").read() == note and os.listdir(parent) == ["beam"], "the regular file is untouched, nothing made beside it")
+    check(phone.state()["ver"] > 0, "beam carries on")
+    os.unlink(inbox)
+    # 7. the inbox deleted in the middle of an upload: a JSON error, the stream failed, the next upload fine
+    salt, data = os.urandom(4), os.urandom(R.CHUNK + 100)
+    st, _, body = phone.req("POST", "/api/up", phone.seal(R.KIND_UPLOAD, struct.pack("<Q", len(data)) + salt + b"cut.bin"))
+    check(st == 200, "an upload begins (the inbox made again)")
+    sid = json.loads(body)["stream"]
+    st, _, _ = phone.req("POST", f"/api/up/{sid}/0", R.frame(phone.keys["p2c"], R.DIR_P2C, salt, sid, 0, False, data[:R.CHUNK]))
+    check(st == 200, "its first chunk")
+    shutil.rmtree(parent)
+    st, _, body = phone.req("POST", f"/api/up/{sid}/1", R.frame(phone.keys["p2c"], R.DIR_P2C, salt, sid, 1, True, data[R.CHUNK:]))
+    j = json.loads(body or b"{}")
+    check(st == 507 and j.get("err") in ("rename", "write"), f"the inbox deleted mid-upload: 507 {j}")
+    check([f["st"] for f in host.state()["in"] if f["name"] == "cut.bin"] == ["fail"], "the stream is marked failed")
+    check(phone.req("POST", f"/api/up/{sid}/1", b"x")[0] == 410, "the stream is over (410)")
+    up("after-cut.bin", b"fine")
+    check(open(os.path.join(inbox, "after-cut.bin"), "rb").read() == b"fine" and
+          not any(f.endswith(".part") for f in inbox_files(inbox)), "the next upload works, no .part left")
+    host.req("POST", "/api/host/stop")
+    code, log = b.wait()
+    check(code == 0 and "the inbox folder was gone: created again" in log and "the inbox folder itself is gone" in log and
+          "recv  refused: the inbox" in log, "exit 0; log lines for the inbox gone, made again, and refused")
+    import re
+    seen = [int(n) for n in re.findall(r"(\d+) received file\(s\) no longer in the inbox", log)]
+    check(seen and max(seen) >= 2 and len(seen) <= 6, f"one log line per change seen, not one per file: {seen}")
+    print(f"e2e: inbox changes on disk: a file deleted by hand left the list in {one:.2f} s; a preview right after "
+          f"answered 410 gone and dropped it (attempt {instant}); the whole inbox and its parent deleted: list empty "
+          f"in {emptied:.2f} s, the next upload made both again; {open_note}; a regular file in its place: upload 507 "
+          f"and Open folder 500, the file untouched; deleted mid-upload: 507, stream failed, next upload fine")
 
 
 # ---- gunzip (src/net/gunzip.c) and the gzip-compressed embedded web page
@@ -781,8 +1105,8 @@ def check_assets(port, wasm):
     """The embedded page: gzip bytes to clients that accept gzip, inflated by the server's
     own gunzip for the others; the same bytes as the files either way."""
     files = {"/": os.path.join(ROOT, "web", "index.html"), "/style.css": os.path.join(ROOT, "web", "style.css"),
-             "/app.js": os.path.join(ROOT, "web", "app.js"), "/icon.svg": os.path.join(ROOT, "web", "icon.svg"),
-             "/beam_crypto.wasm": wasm}
+             "/theme.js": os.path.join(ROOT, "web", "theme.js"), "/app.js": os.path.join(ROOT, "web", "app.js"),
+             "/icon.svg": os.path.join(ROOT, "web", "icon.svg"), "/beam_crypto.wasm": wasm}
     sha = lambda b: hashlib.sha256(b).hexdigest()  # noqa: E731
     sent = raw = 0
     for path, src in files.items():
@@ -806,7 +1130,9 @@ def check_assets(port, wasm):
                        ("br", 0), ("x-gzip", 0), ("gzipped", 0), ("", 0)):
         st, h, _ = http_get(port, "/icon.svg", accept)
         check(st == 200 and (h.get("content-encoding") == "gzip") == bool(gz), f"Accept-Encoding: {accept!r} -> gzip {gz}")
-    print(f"e2e: embedded page: 5 files gzip -9 ({raw} -> {sent} bytes on the wire with Accept-Encoding: gzip), "
+    st, h, body = http_get(port, "/theme.js", "gzip")
+    check(h["content-type"] == "text/javascript; charset=utf-8" and len(body) < 200, f"/theme.js: text/javascript, {len(body)} bytes gzip'd (< 200)")
+    print(f"e2e: embedded page: {len(files)} files gzip -9 ({raw} -> {sent} bytes on the wire with Accept-Encoding: gzip), "
           "without it or with q=0 inflated by the C gunzip; SHA-256 equal to the files either way; Vary on both")
 
 
@@ -1098,7 +1424,7 @@ def check_server(exe, big_mib, wasm_path=None):
         check(first == raw[:R.CHUNK] and lastp == raw[-R.CHUNK:], "big download: first and last chunks authenticate")
         big_note = f", {big_mib} MiB AEAD download in {secs:.1f} s ({size / secs / 1048576:.0f} MiB/s on loopback)"
 
-    peak = b.peak_memory()
+    peak = None if SANITIZED else b.peak_memory()  # ASan's shadow memory is not beam's
     mem_note = f", peak memory {peak / 1048576:.1f} MiB" if peak else ""
     if peak:
         check(peak < 64 * 1048576, f"peak memory {peak} bytes stays bounded")
@@ -1118,6 +1444,9 @@ def check_server(exe, big_mib, wasm_path=None):
           f"link; console drop; texts both ways; terminal and SVG QR codes decode{big_note}{mem_note}")
 
     check_out_sync(exe, tmp)
+    check_msg_delete(exe, tmp)
+    check_in_delete(exe, tmp)
+    check_inbox_gone(exe, tmp)
     check_terminals(exe, tmp)
 
     # ---- Ctrl+C (SIGINT / CTRL_BREAK): .part deleted, clean exit
@@ -1179,7 +1508,10 @@ def main():
     ap.add_argument("--js")
     ap.add_argument("--require-js", action="store_true")
     ap.add_argument("--big-mib", type=int, default=0, help="also download a file of this many MiB (memory check)")
+    ap.add_argument("--sanitized", action="store_true", help="the programs were built with sanitizers (no memory bound)")
     a = ap.parse_args()
+    global SANITIZED
+    SANITIZED = a.sanitized
     for k in ("cli", "kat", "wasm", "gunzip"):
         if getattr(a, k):
             setattr(a, k, os.path.abspath(getattr(a, k)))

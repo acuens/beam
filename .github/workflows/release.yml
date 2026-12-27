@@ -9,9 +9,11 @@ name: Release
 #
 # Jobs: build-wasm (read-only, from the tag) builds beam_crypto.wasm once, runs every
 # test and audit gate, and hands the module to build-cli, which embeds the same bytes
-# into the program on Linux, macOS and Windows. publish computes checksums, attests
-# the three programs (Rekor) and creates the release; if Rekor or the release API
-# fails, re-run only the failed job: nothing is rebuilt.
+# into the program on Linux and Windows. build-macos does the same for Apple silicon only
+# when asked for (-f include_macos=true), never blocks, and is left out of the release
+# when it was not asked for or failed. publish computes checksums of the programs built,
+# attests them (Rekor; public repositories) and creates the release; if Rekor or the
+# release API fails, re-run only the failed job: nothing is rebuilt.
 on:
   workflow_dispatch:
     inputs:
@@ -23,6 +25,10 @@ on:
         description: Dry run (build, test and audit, but attest and publish nothing)
         type: boolean
         default: true
+      include_macos:
+        description: Also build macos-26 (optional, never blocks the release)
+        type: boolean
+        default: false
 
 permissions: {}
 
@@ -91,9 +97,6 @@ jobs:
           - os: ubuntu-24.04
             platform: linux-x86_64
             ext: ''
-          - os: macos-26
-            platform: macos-arm64
-            ext: ''
           - os: windows-latest
             platform: windows-x86_64
             ext: .exe
@@ -123,13 +126,17 @@ jobs:
           name: wasm
           path: build
 
-      - name: MinGW-w64 gcc (Windows)
+      # The release is built with GCC; clang and the lld of the same release are installed
+      # with it, as in ci.yml, so that a clang on PATH never calls the runner's older ld.lld.
+      - name: MinGW-w64 gcc, clang and lld (Windows)
         if: runner.os == 'Windows'
-        shell: pwsh
         run: |
-          C:\msys64\usr\bin\pacman.exe -Sy --noconfirm --needed mingw-w64-ucrt-x86_64-gcc
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          "C:\msys64\ucrt64\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          pkgs=
+          [ -x /c/msys64/ucrt64/bin/gcc.exe ] || pkgs="$pkgs mingw-w64-ucrt-x86_64-gcc"
+          [ -x /c/msys64/ucrt64/bin/clang.exe ] || pkgs="$pkgs mingw-w64-ucrt-x86_64-clang"
+          [ -x /c/msys64/ucrt64/bin/ld.lld.exe ] || pkgs="$pkgs mingw-w64-ucrt-x86_64-lld"
+          if [ -n "$pkgs" ]; then /c/msys64/usr/bin/pacman.exe -Sy --noconfirm --needed $pkgs; fi
+          echo 'C:\msys64\ucrt64\bin' >> "$GITHUB_PATH"
 
       - name: Build and test (C unit tests, e2e, live server)
         env:
@@ -150,9 +157,56 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+  build-macos:
+    name: Program macos-arm64 (never blocks)
+    needs: build-wasm
+    if: ${{ inputs.include_macos }}
+    runs-on: macos-26
+    timeout-minutes: 25
+    continue-on-error: true
+    permissions:
+      contents: read
+    env:
+      TAG: ${{ inputs.tag }}
+    steps:
+      - name: Check the tag
+        run: |
+          [[ $TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::tag '$TAG' is not vMAJOR.MINOR.PATCH"; exit 1; }
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: wasm
+          path: build
+
+      - name: Build and test (C unit tests, e2e, live server)
+        env:
+          JS: node
+          REQUIRE_JS: 1
+        run: VERSION=${TAG#v} ./build.sh test
+
+      - name: Self-test, library allow-list, hardening and size gate
+        run: ./build.sh audit cli
+
+      - name: Name the file
+        run: cp build/beam "build/beam-$TAG-macos-arm64"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cli-macos-arm64
+          path: build/beam-${{ inputs.tag }}-macos-arm64
+          if-no-files-found: error
+          retention-days: 1
+
   publish:
     name: Checksums, attestation, release
-    needs: [build-wasm, build-cli]
+    needs: [build-wasm, build-cli, build-macos]
+    # build-macos may be left out or fail; build-wasm and build-cli may not
+    if: ${{ !cancelled() && needs.build-wasm.result == 'success' && needs.build-cli.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -175,16 +229,22 @@ jobs:
       - name: SHA256SUMS.txt, acuens-release.json, release notes
         run: |
           cd dist
-          files=("beam-$TAG-linux-x86_64" "beam-$TAG-macos-arm64" "beam-$TAG-windows-x86_64.exe")
+          files=("beam-$TAG-linux-x86_64" "beam-$TAG-windows-x86_64.exe")
+          mac=
+          if [ -f "beam-$TAG-macos-arm64" ]; then
+            mac=1
+            files+=("beam-$TAG-macos-arm64")
+          fi
           for f in "${files[@]}"; do [ -f "$f" ] || { echo "::error::missing $f"; exit 1; }; done
-          [ "$(find . -type f | wc -l)" -eq 3 ] || { echo "::error::unexpected files: $(ls)"; exit 1; }
+          [ "$(find . -type f | wc -l)" -eq "${#files[@]}" ] || { echo "::error::unexpected files: $(ls)"; exit 1; }
           sha256sum "${files[@]}" > SHA256SUMS.txt
+          printf '%s\n' "${files[@]}" > ../release-files.txt
           python3 - "$TAG" "$COMMIT" "${files[@]}" <<'EOF'
           import hashlib, json, os, sys
           tag, commit, files = sys.argv[1], sys.argv[2], sys.argv[3:]
-          platforms = ["linux-x86_64", "macos-arm64", "windows-x86_64"]
-          arts = [{"file": f, "platform": p, "bytes": os.path.getsize(f),
-                   "sha256": hashlib.sha256(open(f, "rb").read()).hexdigest()} for f, p in zip(files, platforms)]
+          platform = lambda f: f[len("beam-" + tag + "-"):].removesuffix(".exe")
+          arts = [{"file": f, "platform": platform(f), "bytes": os.path.getsize(f),
+                   "sha256": hashlib.sha256(open(f, "rb").read()).hexdigest()} for f in files]
           meta = {"name": "beam", "version": tag[1:], "tag": tag, "commit": commit, "license": "MIT",
                   "homepage": "https://github.com/acuens/beam", "repository": "https://github.com/acuens/beam",
                   "artifacts": arts}
@@ -209,20 +269,19 @@ jobs:
             echo '```'
             echo
             echo "- One file each, with the web page and beam_crypto.wasm (0 imports) inside; no installation."
-            echo "- Linux: glibc 2.34 or newer (links only libc.so.6). macOS: 12 or newer on Apple silicon, not notarized"
-            echo "  (\`xattr -d com.apple.quarantine\` after verifying). Windows: not code-signed, system DLLs only."
+            echo "- Linux: glibc 2.34 or newer (links only libc.so.6). Windows: not code-signed, system DLLs only."
+            if [ -n "$mac" ]; then echo "- macOS: 12 or newer on Apple silicon, not notarized (\`xattr -d com.apple.quarantine\` after verifying)."; fi
             echo "- \`acuens-release.json\`: name, version, commit and the files above, for tools."
           } > release-notes.md
           { echo "## beam $TAG (dry run: $DRY_RUN)"; echo; cat release-notes.md; echo; echo '```json'; cat acuens-release.json; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-          chmod +x "beam-$TAG-linux-x86_64" "beam-$TAG-macos-arm64"
+          for f in "${files[@]}"; do case "$f" in *-linux-* | *-macos-*) chmod +x "$f" ;; esac; done
 
-      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
-        if: ${{ !inputs.dry_run }}
+      - name: Build provenance attestation (public repositories)
+        if: ${{ !inputs.dry_run && !github.event.repository.private }}
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: |
-            dist/beam-${{ inputs.tag }}-linux-x86_64
-            dist/beam-${{ inputs.tag }}-macos-arm64
-            dist/beam-${{ inputs.tag }}-windows-x86_64.exe
+            dist/beam-${{ inputs.tag }}-*
 
       - name: Create the GitHub release
         if: ${{ !inputs.dry_run }}
@@ -231,6 +290,6 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           cd dist
+          mapfile -t files < ../release-files.txt
           gh release create "$TAG" --verify-tag --title "beam $TAG" --notes-file release-notes.md \
-            "beam-$TAG-linux-x86_64" "beam-$TAG-macos-arm64" "beam-$TAG-windows-x86_64.exe" \
-            SHA256SUMS.txt acuens-release.json
+            "${files[@]}" SHA256SUMS.txt acuens-release.json

@@ -87,13 +87,25 @@ int plat_remove(const char *path);
 int plat_rmdir(const char *path);
 /* Renames without ever replacing: 0 done, 1 the target exists, -1 other error. */
 int plat_rename_noreplace(const char *from, const char *to);
-int plat_mkdirs(const char *path);
+/* Makes sure a directory exists, creating each missing level (POSIX mode 0755, the umask
+   applies; Windows CreateDirectoryW with drive letters, \\server\share and \\?\ prefixes;
+   another process creating a level at the same moment is fine). Fails, changing nothing,
+   if the path or one of its levels exists but is not a directory (a regular file of the
+   same name is never touched). Called only on paths beam chose itself (the inbox). 0 or -1. */
+int plat_ensure_dir(const char *dir);
 /* Creates one new directory that only this user can use (POSIX mode 0700; on Windows the
    inherited ACL of the user's temporary directory). Fails if it exists. 0 or -1. */
 int plat_mkdir_private(const char *path);
 int plat_is_dir(const char *path);
 /* 0 regular file (size set), -1 missing, -2 not a regular file. */
 int plat_file_size(const char *path, uint64_t *size);
+/* What is at a path, links not followed (POSIX lstat, Windows GetFileAttributesExW, which
+   reports a reparse point itself): PLAT_FILE_REG a regular file (size set), PLAT_FILE_GONE
+   nothing there (ENOENT, ENOTDIR, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND),
+   PLAT_FILE_OTHER something else (a directory, a symbolic link, a junction or other
+   reparse point, a device), PLAT_FILE_ERR could not tell (access denied...). */
+enum { PLAT_FILE_REG, PLAT_FILE_GONE, PLAT_FILE_OTHER, PLAT_FILE_ERR };
+int plat_file_kind(const char *path, uint64_t *size);
 int plat_abspath(const char *in, char *out, size_t cap);
 int plat_temp_dir(char *out, size_t cap);
 /* Windows only, for a double-click start: %USERPROFILE%\Downloads. -1 elsewhere. */

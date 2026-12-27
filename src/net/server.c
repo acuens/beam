@@ -764,7 +764,7 @@ static int add_msg(const char *text, size_t len, int from_pc, uint32_t *id)
     if (!t) return -1;
     plat_mutex_lock(&G.lock);
     if (G.nmsgs == MSG_MAX) { /* drop the oldest */
-        beam_memzero(G.msgs[0].text, G.msgs[0].len);
+        beam_wipe(G.msgs[0].text, G.msgs[0].len);
         free(G.msgs[0].text);
         memmove(G.msgs, G.msgs + 1, sizeof G.msgs[0] * (MSG_MAX - 1));
         G.nmsgs--;
@@ -822,6 +822,29 @@ static void api_msg(conn *c, req *r, int from_pc)
     }
     beam_memzero(b, len);
     free(b);
+}
+
+/* POST /api/msg/<id>/del, from the phone or the console: the text is wiped in memory and
+   freed, the message leaves the list, and waiting long polls answer at once (msg_ids). Ids
+   are never reused, so a deleted last message does not confuse a client's m=. */
+static void api_msg_del(conn *c, req *r, uint32_t id, int from_pc)
+{
+    int i, found = 0;
+    plat_mutex_lock(&G.lock);
+    for (i = 0; i < G.nmsgs; i++)
+        if (G.msgs[i].id == id) {
+            beam_wipe(G.msgs[i].text, G.msgs[i].len);
+            free(G.msgs[i].text);
+            memmove(G.msgs + i, G.msgs + i + 1, sizeof G.msgs[0] * (size_t)(G.nmsgs - i - 1));
+            G.nmsgs--;
+            beam_memzero(&G.msgs[G.nmsgs], sizeof G.msgs[0]);
+            found = 1;
+            bump();
+            break;
+        }
+    plat_mutex_unlock(&G.lock);
+    if (found) beam_log("text #%u deleted from the %s", (unsigned)id, from_pc ? "console" : "phone");
+    respond_json(c, r, found ? 200 : 404, found ? "{\"ok\":1}" : "{\"err\":\"gone\"}");
 }
 
 /* ---------------------------------------------------------------- state */
@@ -883,6 +906,13 @@ static void build_state(sbuf *b, uint32_t since, int host)
         }
     }
     sb_puts(b, more ? "],\"more\":1" : "],\"more\":0");
+    /* every message still kept, oldest first: a client drops the ones not listed (deleted) */
+    sb_puts(b, ",\"msg_ids\":[");
+    for (i = 0; i < G.nmsgs; i++) {
+        if (i) sb_put(b, ",", 1);
+        sb_u64(b, G.msgs[i].id);
+    }
+    sb_put(b, "]", 1);
     if (host) {
         sb_puts(b, ",\"in\":[");
         for (i = 0; i < G.nin; i++) {
@@ -945,6 +975,24 @@ static in_t *find_in(uint32_t id)
     return NULL;
 }
 
+/* G.lock held: entry i leaves the received-files list (pointers into G.in move). */
+static void in_drop(int i)
+{
+    memmove(G.in + i, G.in + i + 1, sizeof G.in[0] * (size_t)(G.nin - i - 1));
+    G.nin--;
+    bump();
+}
+
+/* The inbox, made again (with its parents) if someone deleted it since beam started: 0, or
+   -1 if it cannot be, a regular file of the same name being in the way (left untouched). */
+static int inbox_ready(void)
+{
+    if (plat_is_dir(G.inbox)) return 0;
+    if (plat_ensure_dir(G.inbox)) return -1;
+    beam_log("the inbox folder was gone: created again, %s", G.inbox);
+    return 0;
+}
+
 /* G.lock held. The .part file is deleted and the entry marked failed. */
 static void up_fail(up_t *u, const char *why)
 {
@@ -989,6 +1037,11 @@ static void api_up_begin(conn *c, req *r)
     for (i = 7; i >= 0; i--) size = size << 8 | p[i];
     if (size > (1ull << 50)) {
         respond_err(c, r, 400, "size");
+        goto done;
+    }
+    if (inbox_ready()) { /* the inbox was deleted and a file now has its name */
+        beam_log("recv  refused: the inbox %s is not a folder and cannot be made again", G.inbox);
+        respond_err(c, r, 507, "inbox");
         goto done;
     }
     plat_mutex_lock(&G.lock);
@@ -1060,7 +1113,8 @@ static int up_finish(up_t *u, char *final_name)
     char path[PATH_CAP], cand[BEAM_NAME_MAX + 1];
     uint8_t digest[32];
     uint32_t n;
-    in_t *f = find_in(u->in_id);
+    int i;
+    in_t *f;
     plat_close(u->f);
     u->f = BFILE_BAD;
     for (n = 0; n < 10000; n++) {
@@ -1080,6 +1134,12 @@ static int up_finish(up_t *u, char *final_name)
         return -1;
     }
     beam_sha256_final(&u->sha, digest);
+    /* The name was free on disk: an older entry of that name points at a file deleted
+       since (within the last second, before reap saw it). It must not stand for this one. */
+    for (i = 0; i < G.nin;)
+        if (G.in[i].id != u->in_id && G.in[i].st == 1 && !strcmp(G.in[i].name, cand)) in_drop(i);
+        else i++;
+    f = find_in(u->in_id);
     if (f) {
         f->st = 1;
         f->got = u->size;
@@ -1626,8 +1686,36 @@ static int in_lookup(uint32_t id, char *name, char *path, uint64_t *size)
     return found ? 0 : -1;
 }
 
+/* Before a received file is used: 0 if it is still a regular file of the received size;
+   otherwise the answer is sent. Gone from the inbox (deleted, moved, the whole inbox
+   deleted, or now a link or a folder): its entry leaves the list at once, without waiting
+   for the next reap, and 410 {"err":"gone"}. Another size (changed by hand): 410
+   {"err":"changed"}, the entry stays. */
+static int in_check(conn *c, req *r, uint32_t id, const char *path, uint64_t want)
+{
+    uint64_t size = 0;
+    int i, k = plat_file_kind(path, &size);
+    if (k == PLAT_FILE_GONE || k == PLAT_FILE_OTHER) {
+        plat_mutex_lock(&G.lock);
+        for (i = 0; i < G.nin; i++)
+            if (G.in[i].id == id && G.in[i].st == 1) {
+                in_drop(i);
+                break;
+            }
+        plat_mutex_unlock(&G.lock);
+        respond_err(c, r, 410, "gone");
+        return -1;
+    }
+    if (k != PLAT_FILE_REG || size != want) {
+        respond_err(c, r, 410, k == PLAT_FILE_REG ? "changed" : "file");
+        return -1;
+    }
+    return 0;
+}
+
 /* GET /api/host/in/<id>: a received file, for the console's preview. Only files whose
-   upload completed, by their sanitized name inside the inbox, still of the received size. */
+   upload completed, by their sanitized name inside the inbox, still of the received size,
+   never through a link. */
 static void host_in_file(conn *c, req *r, uint32_t id)
 {
     char name[BEAM_NAME_MAX + 1], path[PATH_CAP], extra[BEAM_NAME_MAX * 4 + 160];
@@ -1639,8 +1727,9 @@ static void host_in_file(conn *c, req *r, uint32_t id)
         respond_err(c, r, 404, "file");
         return;
     }
+    if (in_check(c, r, id, path, want)) return;
     fd = plat_open_read(path, &size);
-    if (fd == BFILE_BAD || size != want) { /* moved, deleted or replaced on disk since */
+    if (fd == BFILE_BAD || size != want) { /* replaced in the instant since */
         if (fd != BFILE_BAD) plat_close(fd);
         respond_err(c, r, 410, "file");
         return;
@@ -1666,10 +1755,12 @@ static void host_in_file(conn *c, req *r, uint32_t id)
     free(buf);
 }
 
-/* POST /api/host/inbox/open: shows the inbox in the file manager. No path from the client. */
+/* POST /api/host/inbox/open: shows the inbox in the file manager, made again first if it
+   was deleted. No path from the client. */
 static void host_inbox_open(conn *c, req *r)
 {
-    if (plat_open_dir(G.inbox)) respond_err(c, r, 500, "open");
+    if (inbox_ready()) respond_err(c, r, 500, "inbox");
+    else if (plat_open_dir(G.inbox)) respond_err(c, r, 500, "open");
     else respond_json(c, r, 200, "{\"ok\":1}");
 }
 
@@ -1678,17 +1769,78 @@ static void host_inbox_open(conn *c, req *r)
 static void host_in_reveal(conn *c, req *r, uint32_t id)
 {
     char name[BEAM_NAME_MAX + 1], path[PATH_CAP];
-    uint64_t want = 0, size;
+    uint64_t want = 0;
     if (in_lookup(id, name, path, &want)) {
         respond_err(c, r, 404, "file");
         return;
     }
-    if (plat_file_size(path, &size) || size != want) {
-        respond_err(c, r, 410, "file");
-        return;
-    }
+    if (in_check(c, r, id, path, want)) return;
     if (plat_reveal_file(path, G.inbox)) respond_err(c, r, 500, "open");
     else respond_json(c, r, 200, "{\"ok\":1}");
+}
+
+/* POST /api/host/in/<id>/del: a received file leaves the inbox and the list. The path is
+   the inbox's own with the name beam saved; nothing comes from the client but the id. Under
+   G.lock, so no upload can finish into the same name meanwhile.
+     receiving                   409 busy, nothing touched
+     failed (its .part is gone)  removed from the list
+     no longer on disk, or now a link, a junction or a folder
+                                 removed from the list, the disk untouched: {"ok":1,"missing":1}
+     a regular file of another size (changed by hand)
+                                 409 changed, kept on disk and in the list
+     a regular file of the received size
+                                 deleted (unlink / DeleteFileW, which remove a link
+                                 itself, never its target), then removed from the list */
+static void host_in_del(conn *c, req *r, uint32_t id)
+{
+    char name[BEAM_NAME_MAX + 1], path[PATH_CAP];
+    uint64_t size = 0;
+    in_t *f;
+    int k, i, code = 200;
+    const char *json = "{\"ok\":1}", *what = NULL;
+    name[0] = 0;
+    plat_mutex_lock(&G.lock);
+    f = find_in(id);
+    if (!f) {
+        code = 404;
+        json = "{\"err\":\"gone\"}";
+    } else if (f->st == 0) {
+        code = 409;
+        json = "{\"err\":\"busy\"}";
+    } else {
+        i = (int)(f - G.in);
+        memcpy(name, f->name, sizeof name);
+        if (f->st == 2) {
+            in_drop(i);
+            what = "failed entry removed from the list";
+        } else {
+            path_join(path, G.inbox, name);
+            k = plat_file_kind(path, &size);
+            if (k == PLAT_FILE_GONE || k == PLAT_FILE_OTHER) {
+                in_drop(i);
+                json = "{\"ok\":1,\"missing\":1}";
+                what = k == PLAT_FILE_GONE ? "no longer on disk, removed from the list"
+                                           : "now a link or a folder: left on disk, removed from the list";
+            } else if (k != PLAT_FILE_REG) {
+                code = 500;
+                json = "{\"err\":\"io\"}";
+            } else if (size != f->size) {
+                code = 409;
+                json = "{\"err\":\"changed\"}";
+                what = "changed on disk since it was received: kept";
+            } else if (plat_remove(path)) {
+                code = 500;
+                json = "{\"err\":\"io\"}";
+                what = "could not be deleted";
+            } else {
+                in_drop(i);
+                what = "deleted from the inbox";
+            }
+        }
+    }
+    plat_mutex_unlock(&G.lock);
+    if (what) beam_log("del   %s: %s", name, what);
+    respond_json(c, r, code, json);
 }
 
 static int ip_allowed(uint32_t ip)
@@ -1926,7 +2078,12 @@ static void handle(conn *c, req *r)
 
     if (!strcmp(p, "/api/state") && get) api_state(c, r, host);
     else if (!strcmp(p, "/api/msg") && post) api_msg(c, r, host);
-    else if (!strcmp(p, "/api/up") && post) api_up_begin(c, r);
+    else if (starts(p, "/api/msg/") && post) {
+        size_t n = strlen(p);
+        if (n < 13 || strcmp(p + n - 4, "/del")) respond_err(c, r, 404, "path");
+        else if (parse_u32(p + 9, &a, &e) || !a || strcmp(e, "/del")) respond_err(c, r, 400, "bad");
+        else api_msg_del(c, r, a, host);
+    } else if (!strcmp(p, "/api/up") && post) api_up_begin(c, r);
     else if (starts(p, "/api/up/") && post && !parse_u32(p + 8, &a, &e) && *e == '/') {
         if (!strcmp(e, "/cancel")) api_up_cancel(c, r, a);
         else if (!parse_u32(e + 1, &b, &e) && !*e) api_up_chunk(c, r, a, b);
@@ -1942,6 +2099,8 @@ static void handle(conn *c, req *r)
     else if (starts(p, "/api/host/in/") && get && !parse_u32(p + 13, &a, &e) && !*e) host_in_file(c, r, a);
     else if (starts(p, "/api/host/in/") && post && !parse_u32(p + 13, &a, &e) && !strcmp(e, "/reveal"))
         host_in_reveal(c, r, a);
+    else if (starts(p, "/api/host/in/") && post && !parse_u32(p + 13, &a, &e) && !strcmp(e, "/del"))
+        host_in_del(c, r, a);
     else if (!strcmp(p, "/api/host/inbox/open") && post) host_inbox_open(c, r);
     else if (!strcmp(p, "/api/host/clip/send") && post) host_clip_send(c, r);
     else if (starts(p, "/api/host/clip/set/") && post && !parse_u32(p + 19, &a, &e) && !*e) host_clip_set(c, r, a);
@@ -2162,9 +2321,49 @@ int beam_server_queue_file(const char *path, char *err, size_t errcap)
 
 void beam_server_stop(void) { G.stop = 1; }
 
+/* Received files deleted, moved, or replaced by a link or a folder on disk (the whole inbox
+   deleted too) leave the console's list within a second, links never followed. Uploads in
+   progress are not looked at; failed entries stay until removed. The disk is asked without
+   G.lock held (an inbox on a network share must not hold up every request): the names are
+   copied first, and the entries found gone are then removed by id. 0 or the number removed. */
+static int reap_in(void)
+{
+    static struct {
+        uint32_t id;
+        char name[BEAM_NAME_MAX + 1];
+    } seen[IN_MAX]; /* the main thread alone calls reap() */
+    int i, j, n = 0, gone = 0;
+    plat_mutex_lock(&G.lock);
+    for (i = 0; i < G.nin; i++)
+        if (G.in[i].st == 1) {
+            seen[n].id = G.in[i].id;
+            memcpy(seen[n].name, G.in[i].name, sizeof seen[n].name);
+            n++;
+        }
+    plat_mutex_unlock(&G.lock);
+    for (j = 0; j < n; j++) {
+        char path[PATH_CAP];
+        uint64_t sz;
+        int k;
+        path_join(path, G.inbox, seen[j].name); /* G.inbox never changes after start */
+        k = plat_file_kind(path, &sz);
+        if (k != PLAT_FILE_GONE && k != PLAT_FILE_OTHER) seen[j].id = 0;
+    }
+    plat_mutex_lock(&G.lock);
+    for (j = 0; j < n; j++)
+        for (i = 0; seen[j].id && i < G.nin; i++)
+            if (G.in[i].id == seen[j].id && G.in[i].st == 1) {
+                in_drop(i);
+                gone++;
+                break;
+            }
+    plat_mutex_unlock(&G.lock);
+    return gone;
+}
+
 static void reap(void)
 {
-    int i;
+    int i, gone = reap_in(), inbox_gone = gone && !plat_is_dir(G.inbox);
     uint64_t now = plat_mono_ms();
     plat_mutex_lock(&G.lock);
     for (i = 0; i < UP_MAX; i++)
@@ -2192,6 +2391,9 @@ static void reap(void)
         i++;
     }
     plat_mutex_unlock(&G.lock);
+    if (gone) /* one line per change seen, however many files: no flood when the inbox goes */
+        beam_log("%d received file(s) no longer in the inbox: removed from the list%s", gone,
+                 inbox_gone ? " (the inbox folder itself is gone; the next upload creates it again)" : "");
 }
 
 void beam_server_run(void)
@@ -2279,7 +2481,7 @@ void beam_server_cleanup(void)
     }
     if (G.tmpdir[0]) plat_rmdir(G.tmpdir);
     for (i = 0; i < G.nmsgs; i++) {
-        beam_memzero(G.msgs[i].text, G.msgs[i].len);
+        beam_wipe(G.msgs[i].text, G.msgs[i].len);
         free(G.msgs[i].text);
     }
     beam_memzero(G.msgs, sizeof G.msgs);

@@ -1,0 +1,1 @@
+try{let t=new URLSearchParams(location.search).get('theme')||localStorage.getItem('acuens_card_theme'),d=document.documentElement;d.setAttribute('data-theme',t==='dark'?t:'light');d.classList.add('no-anim')}catch(_){}

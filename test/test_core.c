@@ -1,7 +1,8 @@
 /*
  * Unit tests of the beam core (src/core). Standard vectors, tampering of the chunked
  * AEAD stream, file name edge cases, QR structure and determinism, the built-in
- * self-test.
+ * self-test, beam_wipe; and of the platform layer's inbox primitives (plat_ensure_dir,
+ * plat_file_kind) on real directories in the temporary folder.
  *
  *   test_core            run every test
  *   test_core --kat      print deterministic outputs as JSON (test/e2e_test.py
@@ -10,11 +11,18 @@
  *                        matrix of each (decoded independently by test/qr_decode.py)
  * SPDX-License-Identifier: MIT
  */
+#if !defined(_WIN32) && !defined(__APPLE__)
+#define _POSIX_C_SOURCE 200809L /* symlink(2) */
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 
 #include "../src/core/beam.h"
+#include "../src/net/plat.h"
 
 /* SHA-256 of the module matrix (rows of 0/1 bytes) for the 72-byte URL of test_qr(),
    independently decoded by test/qr_decode.py when it was pinned. */
@@ -69,6 +77,10 @@ static void test_sha256(void)
     beam_sha256("abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrst"
                 "nopqrstu", 112, d);
     CHECK(eq_hex(d, 32, "cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1"), "SHA-256 896 bits");
+    if (!big) {
+        CHECK(0, "1 MB for the SHA-256 a x 10^6 vector");
+        return;
+    }
     memset(big, 'a', 1000000);
     beam_sha256(big, 1000000, d);
     CHECK(eq_hex(d, 32, "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"), "SHA-256 a x 10^6");
@@ -191,6 +203,29 @@ static void test_chacha_poly(void)
         for (i = 0; i < 37; i++)
             if (z[i]) break;
         CHECK(i == 37, "memzero");
+    }
+    {
+        /* beam_wipe: exactly n bytes, NULL a no-op; a heap buffer wiped to its last byte
+           (AddressSanitizer, in SANITIZE=1 runs, would see a byte too many) */
+        uint8_t z[33];
+        char *h = (char *)malloc(64);
+        memset(z, 0xa5, sizeof z);
+        beam_wipe(z, 32);
+        for (i = 0; i < 32; i++)
+            if (z[i]) break;
+        CHECK(i == 32 && z[32] == 0xa5, "beam_wipe zeroes exactly n bytes");
+        beam_wipe(z + 32, 0);
+        CHECK(z[32] == 0xa5, "beam_wipe of 0 bytes changes nothing");
+        beam_wipe(NULL, 16);
+        CHECK(1, "beam_wipe(NULL, n) does nothing");
+        if (h) {
+            memset(h, 'k', 64);
+            beam_wipe(h, 64);
+            for (i = 0; i < 64; i++)
+                if (h[i]) break;
+            CHECK(i == 64, "beam_wipe of a heap buffer, then free");
+            free(h);
+        }
     }
 }
 
@@ -566,6 +601,107 @@ static int qr_dump(void)
     return 0;
 }
 
+/* ---------------------------------------------------------------- inbox primitives (plat) */
+
+static int put_file(const char *path, const char *text)
+{
+    bfile f = plat_create_excl(path);
+    int rc;
+    if (f == BFILE_BAD) return -1;
+    rc = plat_write_all(f, text, strlen(text));
+    plat_close(f);
+    return rc;
+}
+
+static int same_text(const char *path, const char *text)
+{
+    char got[64];
+    uint64_t size = 0;
+    long n;
+    bfile f = plat_open_read(path, &size);
+    if (f == BFILE_BAD) return 0;
+    n = plat_read(f, got, sizeof got);
+    plat_close(f);
+    return size == strlen(text) && n == (long)size && !memcmp(got, text, size);
+}
+
+static void test_plat_files(void)
+{
+    char base[1024], root[1100], a[1150], deep[1200], slash[1210], file[1150], below[1200], none[1150], none2[1200];
+    char hex[17], kept[] = "the user's own file";
+    uint8_t rnd[8];
+    uint64_t size = 0;
+    if (plat_temp_dir(base, sizeof base) || plat_random(rnd, sizeof rnd)) {
+        CHECK(0, "temporary folder and randomness for the plat tests");
+        return;
+    }
+    beam_hex(rnd, 8, hex);
+    hex[16] = 0;
+    snprintf(root, sizeof root, "%s%cbeam-test-%s", base, PLAT_SEP, hex);
+    snprintf(a, sizeof a, "%s%ca", root, PLAT_SEP);
+    snprintf(deep, sizeof deep, "%s%cb%cc", a, PLAT_SEP, PLAT_SEP);
+    snprintf(slash, sizeof slash, "%s%c", deep, PLAT_SEP);
+    snprintf(file, sizeof file, "%s%cbeam", root, PLAT_SEP);
+    snprintf(below, sizeof below, "%s%cinside", file, PLAT_SEP);
+    snprintf(none, sizeof none, "%s%cnothing", root, PLAT_SEP);
+    snprintf(none2, sizeof none2, "%s%cnothing%cdeeper", root, PLAT_SEP, PLAT_SEP);
+
+    /* plat_ensure_dir: every missing level at once; again and again; a trailing separator */
+    CHECK(!plat_is_dir(root), "the test folder does not exist yet");
+    CHECK(plat_ensure_dir(deep) == 0 && plat_is_dir(deep), "plat_ensure_dir creates 4 missing levels");
+    CHECK(plat_ensure_dir(deep) == 0 && plat_ensure_dir(root) == 0, "plat_ensure_dir on existing folders: 0, nothing to do");
+    CHECK(plat_ensure_dir(slash) == 0, "plat_ensure_dir with a trailing separator");
+    CHECK(plat_ensure_dir("") == -1, "plat_ensure_dir of an empty path: -1");
+    /* the inbox deleted and a regular file of its name made instead: refused, the file kept */
+    CHECK(put_file(file, kept) == 0, "a regular file where a folder is wanted");
+    CHECK(plat_ensure_dir(file) == -1, "plat_ensure_dir over a regular file of the same name: -1");
+    CHECK(plat_ensure_dir(below) == -1, "plat_ensure_dir of a level below a regular file: -1");
+    CHECK(same_text(file, kept), "the regular file is untouched, byte for byte");
+
+    /* plat_file_kind: what reap and the delete call see; links never followed */
+    CHECK(plat_file_kind(file, &size) == PLAT_FILE_REG && size == strlen(kept), "plat_file_kind: a regular file and its size");
+    CHECK(plat_file_kind(deep, &size) == PLAT_FILE_OTHER, "plat_file_kind: a folder is not a regular file");
+    CHECK(plat_file_kind(none, &size) == PLAT_FILE_GONE, "plat_file_kind: nothing there");
+    CHECK(plat_file_kind(none2, &size) == PLAT_FILE_GONE, "plat_file_kind: its folder is gone too");
+#ifdef _WIN32
+    {
+        /* the root of a \\?\C:\ path is skipped, never "created" */
+        char lp[1320], lp1[1300];
+        snprintf(lp1, sizeof lp1, "\\\\?\\%s%cw", root, PLAT_SEP);
+        snprintf(lp, sizeof lp, "%s%cx", lp1, PLAT_SEP);
+        CHECK(plat_ensure_dir(lp) == 0 && plat_is_dir(lp), "plat_ensure_dir of a \\\\?\\C:\\ path");
+        plat_rmdir(lp);
+        plat_rmdir(lp1);
+    }
+#else
+    {
+        char link[1150], dangling[1150], target[1150];
+        snprintf(link, sizeof link, "%s%clink", root, PLAT_SEP);
+        snprintf(dangling, sizeof dangling, "%s%cdangling", root, PLAT_SEP);
+        snprintf(target, sizeof target, "%s%cnot-made", root, PLAT_SEP);
+        if (symlink(file, link) == 0) {
+            CHECK(plat_file_kind(link, &size) == PLAT_FILE_OTHER, "plat_file_kind: a symbolic link to a file is not followed");
+            CHECK(plat_file_size(link, &size) == 0, "(plat_file_size follows it: the link works)");
+            plat_remove(link);
+            CHECK(same_text(file, kept), "removing the link leaves its target");
+        } else CHECK(0, "symlink() for the plat tests");
+        /* a dangling link where the inbox was: never created through */
+        if (symlink(target, dangling) == 0) {
+            CHECK(plat_ensure_dir(dangling) == -1 && !plat_is_dir(target) && plat_file_kind(target, &size) == PLAT_FILE_GONE,
+                  "plat_ensure_dir over a dangling symbolic link: -1, its target not created");
+            plat_remove(dangling);
+        } else CHECK(0, "symlink() for the plat tests");
+    }
+#endif
+    plat_remove(file);
+    plat_rmdir(deep);
+    snprintf(slash, sizeof slash, "%s%cb", a, PLAT_SEP);
+    plat_rmdir(slash);
+    plat_rmdir(a);
+    plat_rmdir(root);
+    CHECK(!plat_is_dir(root), "the test folder is removed");
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "--kat")) return kat();
@@ -576,12 +712,14 @@ int main(int argc, char **argv)
     test_chunks();
     test_names();
     test_qr();
+    test_plat_files();
     CHECK(beam_selftest() == 0, "beam_selftest()");
     if (failures) {
         fprintf(stderr, "test_core: %d of %d checks FAILED\n", failures, checks);
         return 1;
     }
-    printf("test_core: %d checks PASS (FIPS 180-4, RFC 4231, RFC 5869, RFC 8439 vectors; chunk tampering; file names; QR)\n",
+    printf("test_core: %d checks PASS (FIPS 180-4, RFC 4231, RFC 5869, RFC 8439 vectors; chunk tampering; file names; QR; "
+           "beam_wipe; plat_ensure_dir and plat_file_kind)\n",
            checks);
     return 0;
 }

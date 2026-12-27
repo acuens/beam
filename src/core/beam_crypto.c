@@ -26,6 +26,11 @@ void beam_memzero(void *dst, size_t n)
     while (n--) *d++ = 0;
 }
 
+void beam_wipe(void *p, size_t n)
+{
+    if (p) beam_memzero(p, n);
+}
+
 int beam_ct_eq(const void *a, const void *b, size_t n)
 {
     const volatile uint8_t *x = (const volatile uint8_t *)a;

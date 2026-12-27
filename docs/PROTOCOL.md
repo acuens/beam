@@ -138,11 +138,12 @@ Memory stays bounded: each side holds one chunk (about 1 MiB) at a time.
 
 | Method and path | Auth | Request body | Answer |
 | --- | --- | --- | --- |
-| `GET /`, `/app.js`, `/style.css`, `/icon.svg`, `/beam_crypto.wasm` | none | | the embedded page (CSP header on `/`), stored gzip -9 compressed: with an `Accept-Encoding` that accepts `gzip` (a `gzip` member whose `q` is not 0) sent as is with `Content-Encoding: gzip`, otherwise inflated by the server; `Vary: Accept-Encoding` either way |
+| `GET /`, `/theme.js`, `/app.js`, `/style.css`, `/icon.svg`, `/beam_crypto.wasm` | none | | the embedded page (CSP header on `/`), stored gzip -9 compressed: with an `Accept-Encoding` that accepts `gzip` (a `gzip` member whose `q` is not 0) sent as is with `Content-Encoding: gzip`, otherwise inflated by the server; `Vary: Accept-Encoding` either way |
 | `GET /api/hello` | none | | clock and mode, see section 2 |
 | `GET /api/state?v=<ver>&m=<msg>` | yes | | envelope kind 3 (long poll) |
 | `POST /api/msg` | yes | envelope kind 1 (at most 1 MiB of text) | `{"id":N}` |
-| `POST /api/up` | yes | envelope kind 2 | `{"stream":S,"chunks":n}` |
+| `POST /api/msg/<id>/del` | yes | | deletes that message for everyone, phone or console alike (see "Deleting"): `{"ok":1}`; 404 `{"err":"gone"}` if there is no such message (deleted already, perhaps from the other side); 400 `{"err":"bad"}` if `<id>` is not a positive decimal integer |
+| `POST /api/up` | yes | envelope kind 2 | `{"stream":S,"chunks":n}`; 507 `{"err":"inbox"}` if the inbox is gone and cannot be made again (a regular file has its name) |
 | `POST /api/up/<S>/<i>` | yes | frame of chunk `i` | `{"ok":1}`, last one `{"ok":1,"done":1}` |
 | `POST /api/up/<S>/cancel` | yes | | `{"ok":1}` |
 | `GET /api/dl/<id>` | yes | | the framed stream (section 4) |
@@ -150,9 +151,10 @@ Memory stays bounded: each side holds one chunk (about 1 MiB) at a time.
 | `GET /d/<token>/<name>` | token | | the file, unencrypted, `Content-Disposition: attachment` |
 | `GET /api/host/info` | console | | addresses, port, inbox, mode (JSON) |
 | `GET /api/host/qr.svg?ip=<a.b.c.d>` | console | | the phone URL for that address as an SVG QR code |
-| `GET /api/host/in/<id>` | console | | a received file (upload complete, still of the received size in the inbox, else 404 / 410), inline with its type for images `.png .jpg .jpeg .webp .gif .bmp .avif .ico`, video `.mp4 .m4v .webm .mov .ogv`, audio `.mp3 .m4a .wav .ogg .flac .aac`, `.pdf`, and as `text/plain; charset=utf-8` for `.txt .md .log .json .csv .yml .yaml .toml .ini .conf .c .h .py .js .ts .css .sh`; anything else (SVG, HTML, XHTML, XML, executables, archives...) as `application/octet-stream` with `Content-Disposition: attachment` |
+| `GET /api/host/in/<id>` | console | | a received file (upload complete, still a regular file of the received size in the inbox; else 404 `{"err":"file"}` for no such completed file, 410 `{"err":"gone"}` when it is no longer there, the entry then leaving the list at once, 410 `{"err":"changed"}` for another size), inline with its type for images `.png .jpg .jpeg .webp .gif .bmp .avif .ico`, video `.mp4 .m4v .webm .mov .ogv`, audio `.mp3 .m4a .wav .ogg .flac .aac`, `.pdf`, and as `text/plain; charset=utf-8` for `.txt .md .log .json .csv .yml .yaml .toml .ini .conf .c .h .py .js .ts .css .sh`; anything else (SVG, HTML, XHTML, XML, executables, archives...) as `application/octet-stream` with `Content-Disposition: attachment` |
 | `POST /api/host/in/<id>/reveal` | console | | selects that received file in the file manager (Windows `explorer.exe /select,`, macOS `open -R`, Linux: its folder); never opens or runs the file; no path from the client; 404 / 410 as above, 500 `{"err":"open"}` if the file manager cannot be started |
-| `POST /api/host/inbox/open` | console | | shows the inbox folder in the file manager (Windows `explore`, `open`, `xdg-open`); no path is taken from the client; 500 `{"err":"open"}` if that fails |
+| `POST /api/host/in/<id>/del` | console | | deletes that received file from the inbox and the list (see "Deleting"): `{"ok":1}`, or `{"ok":1,"missing":1}` when only the entry went; 409 `{"err":"busy"}` while it is being received, 409 `{"err":"changed"}` for a file changed on disk since, 404 `{"err":"gone"}` for no such entry, 500 `{"err":"io"}` if the file could not be deleted |
+| `POST /api/host/inbox/open` | console | | shows the inbox folder in the file manager (Windows `explore`, `open`, `xdg-open`), made again first if it was deleted; no path is taken from the client; 500 `{"err":"inbox"}` if it cannot be made again, 500 `{"err":"open"}` if the file manager fails |
 | `POST /api/host/add` | console | the file; `X-Beam-Name: <percent-encoded name>` | `{"id":N}` |
 | `POST /api/host/del/<id>` | console | | `{"ok":1}` |
 | `POST /api/host/clip/send` | console | | the computer's clipboard text becomes a message |
@@ -169,6 +171,7 @@ Errors are JSON `{"err":"<word>"}` with a 4xx or 5xx status. Bodies use
  "out":[{"id":1,"name":"photo.jpg","size":2345678}],
  "msgs":[{"id":5,"from":"phone","t":1765500000000,"text":"..."}],
  "more":0,
+ "msg_ids":[2,5],
  "in":[{"id":3,"name":"clip.mp4","size":9000000,"got":9000000,"t":1765500000000,"st":"ok","sha":"<sha-256 hex>"}]}
 ```
 
@@ -176,18 +179,26 @@ Errors are JSON `{"err":"<word>"}` with a 4xx or 5xx status. Bodies use
   from `ver` or a message newer than `m` exists; otherwise it waits up to 25 seconds.
 - `msgs` holds the messages newer than `m` (at most 50 are kept, in memory only).
   `more: 1` means there are further messages: ask again with the new `m`.
+- `msg_ids` lists the ids of every message the hub still keeps, oldest first (50 at
+  most). A client drops the messages it shows that are not in it (deleted), then adds
+  the new ones from `msgs`. Message ids only grow and are never reused, even when the
+  newest message is deleted, so `m` stays valid.
 - `in` (files received, with progress and SHA-256) is sent to the console only.
 
 ### Upload
 
-1. `POST /api/up` with the metadata envelope. The hub sanitizes the name, creates
-   `.beam.<random>.<S>.part` in the inbox and answers the stream id `S` and chunk count.
+1. `POST /api/up` with the metadata envelope. The hub sanitizes the name, makes the
+   inbox again if it was deleted (see "Received files on disk"), creates
+   `.beam.<random>.<S>.part` in it and answers the stream id `S` and chunk count.
 2. `POST /api/up/S/i` for `i = 0 .. n-1`, in order, one at a time. A chunk out of
    order gets 409; a wrong length, a wrong tag or a cut connection deletes the
    `.part` file and ends the stream (400 or nothing).
 3. After the last chunk the `.part` file is renamed to the sanitized name, never
    replacing a file: `name (1).ext`, `name (2).ext`... A stream idle for 60 seconds is
-   deleted. At most 32 uploads run at once.
+   deleted. At most 32 uploads run at once. If the inbox is deleted while a file is
+   being received, the chunk that cannot be written or the final rename gets 507
+   `{"err":"write"}` or `{"err":"rename"}`; the stream is failed, its handle closed and
+   its `.part` removed; the next upload makes the inbox again.
 
 File names are reduced to their last path component and made valid UTF-8 without
 control, bidirectional-override or `< > : " / \ | ? *` characters; no leading dot, no
@@ -214,6 +225,48 @@ changes, so a waiting long poll answers at once. Clients bound each long poll by
 deadline a little above 25 s (the page uses 32 s) and ask with `v=0` when they come
 back to the foreground, regain focus or the network, so that a phone that slept never
 keeps showing a stale list.
+
+### Deleting
+
+`POST /api/msg/<id>/del` (any authenticated client: the phone or the console) wipes the
+message's text in the hub's memory (`beam_wipe`), frees it and removes it from the list;
+`ver` changes, so waiting long polls answer at once, and every client drops it on the
+next state document (`msg_ids`). No confirmation is asked: a message is easy to send
+again.
+
+`POST /api/host/in/<id>/del` (console only) acts on the hub's own record: the path is the
+inbox the hub started with and the name it saved the file under; nothing but the id comes
+from the client. Under the hub's lock (no upload can finish into that name meanwhile):
+
+| The entry | What happens | Answer |
+| --- | --- | --- |
+| being received | nothing | 409 `{"err":"busy"}` |
+| failed (its `.part` already deleted) | removed from the list | `{"ok":1}` |
+| completed, nothing at its path any more (`ENOENT`, `ENOTDIR`, `ERROR_FILE_NOT_FOUND`, `ERROR_PATH_NOT_FOUND`) | removed from the list | `{"ok":1,"missing":1}` |
+| completed, its path is now a symbolic link, a junction or another reparse point, a folder or a device (POSIX `lstat`, Windows `GetFileAttributesExW`: links are never followed) | removed from the list; **nothing on disk is deleted**, neither the link nor what it points to | `{"ok":1,"missing":1}` |
+| completed, a regular file of another size than it was received with (changed by hand) | **kept**, on disk and in the list | 409 `{"err":"changed"}` |
+| completed, a regular file of the received size | deleted (`unlink` / `DeleteFileW`, which remove a link itself and never its target, should one appear in the instant between), then removed from the list | `{"ok":1}`, or 500 `{"err":"io"}` if the system refuses |
+
+### Received files on disk
+
+Once a second (with the check of the outgoing list) the hub looks at every completed
+received file, links not followed. One that is gone (deleted, moved, or the whole inbox
+deleted) or is no longer a regular file (a link or a folder in its place) leaves the list
+and `ver` changes, so the console's waiting long poll gets the new list within a second.
+Files being received are never looked at; failed entries stay until removed. The hub logs
+one line per change it sees, however many files went. A `GET /api/host/in/<id>` or
+`POST .../reveal` that finds the file gone before that answers 410 `{"err":"gone"}` and
+removes the entry in the same call; the page then asks for a fresh state at once and
+closes a preview of that file.
+
+When the inbox itself is gone, the next `POST /api/up` and `POST /api/host/inbox/open`
+make it again, with its missing parent folders (`plat_ensure_dir`: POSIX `mkdir` mode
+0755 per level, Windows `CreateDirectoryW` per level after the drive or `\\server\share`
+root; another process creating a level at the same time is fine). Only the inbox the hub
+started with is ever made this way, and if anything at its path, or at one of its
+parents, is not a folder (say a text file named like it), nothing is created or changed:
+the upload gets 507 `{"err":"inbox"}`, Open folder 500 `{"err":"inbox"}`, and that file
+stays as it is.
 
 ## 6. Limits
 

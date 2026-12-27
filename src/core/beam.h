@@ -17,6 +17,9 @@ void beam_memcpy(void *dst, const void *src, size_t n);
 void beam_memset(void *dst, int c, size_t n);
 /* Zeroes through a volatile pointer, so the stores are not optimised away. */
 void beam_memzero(void *dst, size_t n);
+/* Wipes a secret before its memory is released or reused: beam_memzero, and nothing for
+   NULL. The caller frees the buffer afterwards (the core has no allocator). */
+void beam_wipe(void *p, size_t n);
 /* Constant-time comparison: 1 if the n bytes are equal, 0 otherwise. */
 int beam_ct_eq(const void *a, const void *b, size_t n);
 

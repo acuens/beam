@@ -180,7 +180,7 @@ int main(int argc, char **argv)
             inbox = default_inbox;
         }
     }
-    if (inbox && !plat_is_dir(inbox) && plat_mkdirs(inbox)) return fail("cannot create the inbox directory", inbox);
+    if (inbox && plat_ensure_dir(inbox)) return fail("cannot create the inbox directory", inbox);
     o.inbox = inbox;
 
     if (beam_server_init(&o, err, sizeof err)) return fail(err, NULL);

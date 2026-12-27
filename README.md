@@ -8,7 +8,7 @@ the computer, scan the QR code with the phone's camera, and both sides can send
 files, photos, videos, texts and links to each other. Android, iPhone and iPad work
 the same, in the browser they already have.
 
-- **One file, no dependencies.** `beam` is a single C99 program (about 150 KB on
+- **One file, no dependencies.** `beam` is a single C99 program (about 160 KB on
   Windows and Linux, limit 200 KB) that links only the system libraries. Its
   cryptography, QR code encoder, HTTP/1.1 server, network interface detection, gzip
   decoder and web page are all in this repository; there is no third-party code in
@@ -71,6 +71,19 @@ the text stream with
 zone for files to offer to the phone, and a button that stops beam safely. Started
 by a double-click, beam saves into `Downloads\beam` (or `beam-inbox` next to the
 program) and says so.
+
+**Lists and deletion.** Every list that grows (texts, files for the phone, files
+received, transfers) shows 10 entries a page, newest first (files for the phone in the
+order they were queued), with a page bar only past 10; a new text or file does not move
+you off the page you are reading, and a page emptied by deletions steps back. "Clear done"
+removes finished transfers. Either side can delete any text ("Delete", for both sides at
+once: the text is wiped from beam's memory). The console can delete a received file: the
+first press asks ("Delete?"), the second deletes it from the inbox, unless it was changed
+on disk since (another size: kept) or is now a link or a folder (never followed: only the
+list entry goes). Files deleted by hand, or the whole inbox folder, leave the list within
+a second (an open preview closes); the next upload or "Open folder" makes the inbox again,
+but never over a regular file of the same name. The page starts in the theme you chose
+(as on acuens.dev: dark from the first frame, no white flash).
 
 The first time, Windows Defender Firewall asks whether `beam.exe` may accept
 connections: allow it on private networks, or the phone cannot connect. On macOS the
@@ -157,8 +170,9 @@ chmod +x beam-v1.0.0-linux-x86_64 && ./beam-v1.0.0-linux-x86_64 --selftest
 ```
 
 Replace `v1.0.0` with the release you downloaded. The Linux binary needs glibc 2.34
-or newer; the macOS binary runs on macOS 12 or newer (Apple silicon); the Windows
-binary is not code-signed and imports only system DLLs.
+or newer; the Windows binary is not code-signed and imports only system DLLs; a macOS
+binary, in the releases that include one (it is built only when asked for), runs on
+macOS 12 or newer (Apple silicon). Changes between releases: [CHANGELOG.md](CHANGELOG.md).
 
 ## Build from source
 
@@ -173,9 +187,13 @@ Node.js to run the WASM module in tests; optionally Chrome for the browser test.
 ./build.sh audit     # hard gates: WASM, program, web page, privacy
 ./build.sh           # all four
 ./build.sh browser   # headless Chrome against a real beam (test/browser_check.mjs)
+SANITIZE=1 ./build.sh test   # Linux, macOS: the same tests on builds with ASan, UBSan and LSan
 ```
 
-Generated files stay in `build/`; nothing generated is committed.
+Generated files stay in `build/`; nothing generated is committed. CI
+(`.github/workflows/ci.yml`, started by hand) builds, tests and audits on Linux and on
+Windows (with GCC and with Clang and its own lld); macOS only when asked for
+(`-f include_macos=true`), never blocking.
 
 `./build.sh test` runs:
 
@@ -185,7 +203,10 @@ Generated files stay in `build/`; nothing generated is committed.
   bit of ciphertext, tag or AAD, swapped chunks, a stream cut short, the other
   direction, the other key: all refused); file name edge cases (`../etc/passwd`,
   `..\a\b`, `CON.txt`, empty names, long UTF-8, control and bidi characters,
-  overlong UTF-8, numbering); QR structure and a pinned matrix; the self-test.
+  overlong UTF-8, numbering); QR structure and a pinned matrix; the self-test;
+  `beam_wipe`; and, on real folders, `plat_ensure_dir` (several missing levels, again on
+  an existing folder, refused over a regular file of the same name, which stays as it
+  is, and never through a dangling link) and `plat_file_kind` (links not followed).
 - `test/e2e_test.py` (Python standard library only), with an independent Python
   implementation of the protocol (`test/beam_ref.py`) and an independent QR decoder
   (`test/qr_decode.py`):
@@ -201,6 +222,16 @@ Generated files stay in `build/`; nothing generated is committed.
     (5 chunks) downloads, with equal SHA-256; texts go both ways; the QR codes in the
     terminal and in the console's SVG decode to the phone URL; Ctrl+C and "Stop" wipe
     the keys and delete unfinished files;
+  - deletion: texts deleted from either side (401 without the key, 404 a second time,
+    400 for a bad id), `msg_ids` updated, a waiting long poll answering at once, ids
+    still growing; received files deleted by the console only (403 for a phone), 409
+    while receiving or when changed on disk, a link or folder in their place left
+    untouched;
+  - files deleted by hand leave the list within 2 s (a preview right after answers 410
+    and drops them at once); the whole inbox deleted: the list empties, the next upload
+    makes it again (on Linux and macOS "Open folder" too); a regular file in its place
+    makes uploads fail cleanly and stays byte for byte; an upload cut by its deletion
+    fails with a JSON error and the next one works;
   - on a terminal (a pseudo-terminal; on Windows a pipe named like an MSYS2
     terminal's) the QR code is drawn in colour, square, with 2 light modules on every
     side; with a fake browser opener on Linux and macOS, beam opens the console by
@@ -214,8 +245,12 @@ Generated files stay in `build/`; nothing generated is committed.
     buffers of exactly the right size.
 - `./build.sh browser`: headless Chrome loads the console and, under a LAN-like
   host name (not a secure context, no `crypto.subtle`), the phone page at 390 px;
-  real encrypted uploads, downloads and texts; 0 console errors, 0 failed or
-  outside requests; the CSP blocks an injected inline script.
+  real encrypted uploads, downloads and texts; a saved dark theme from the first frame
+  (`data-theme`, the root's `#0b0d0e`, `no-anim`, then transitions back); pages of 10
+  for texts, files for the phone, received files and transfers, kept across long polls,
+  stepping back when emptied, thumbnails fetched page by page; deletion in the page, a
+  file deleted on disk leaving the list, an open preview of it closing; 0 console
+  errors, 0 failed or outside requests; the CSP blocks an injected inline script.
 
 `./build.sh audit` fails on: a WASM module of 14,336 bytes or more, with imports, other
 exports, custom sections or a growable memory; a program of 204,800 bytes or more,
@@ -223,7 +258,9 @@ linking anything but the system libraries (`libc.so.6`; `libSystem.B.dylib`; sys
 DLLs, no MinGW runtime DLL), without its hardening (PIE, RELRO, BIND_NOW,
 non-executable stack, stack protector; ASLR and DEP on Windows), or failing
 `--selftest`; a page with a CSP other than the required one, inline code, outside
-resources, or colours and fonts other than acuens.github.io's; personal directory
+resources, colours and fonts other than acuens.github.io's, or a `theme.js` that is not
+the synchronous acuens.dev theme script under 200 bytes gzip'd; workflows that start by
+themselves, block on macOS or install Clang on Windows without its lld; personal directory
 paths, access tokens, private keys or e-mail addresses (other than GitHub noreply)
 in any file, git object or commit, or a commit by another identity.
 
@@ -234,7 +271,7 @@ src/core/    beam.h, beam_crypto.c (primitives, keys, chunks, envelopes), beam_q
 src/net/     plat.h, plat_posix.c, plat_win.c (sockets, interfaces, files, clipboard), server.c, server.h,
              gunzip.c, gunzip.h (inflates the embedded page for clients without gzip)
 src/cli.c    the program; src/wasm_api.c: the WASM module's exports
-web/         index.html, style.css, app.js, icon.svg (embedded into the program)
+web/         index.html, style.css, theme.js, app.js, icon.svg (embedded into the program)
 tools/       pack_web.py
 test/        test_core.c, gunzip_check.c, e2e_test.py, beam_ref.py, qr_decode.py, wasm_check.mjs, browser_check.mjs,
              audit.py

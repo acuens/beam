@@ -6,7 +6,7 @@
 账号，手机上也不用装 App：在电脑上运行 `beam`，用手机相机扫一下二维码，两边就能互相发
 文件、照片、视频、文字和链接。Android、iPhone、iPad 都一样，用的就是手机自带的浏览器。
 
-- **一个文件，零依赖。** `beam` 是单个 C99 程序（Windows 与 Linux 上约 150 KB，上限 200 KB），
+- **一个文件，零依赖。** `beam` 是单个 C99 程序（Windows 与 Linux 上约 160 KB，上限 200 KB），
   只链接系统库。加密原语、二维码编码器、HTTP/1.1 服务器、网卡探测、gzip 解码器和网页，全部在
   本仓库里从零写成，不含任何第三方代码。网页以 gzip 压缩的形式内嵌，浏览器（都支持 gzip）
   直接收到压缩数据；不支持 gzip 的客户端收到的是程序当场解压的原文。
@@ -57,6 +57,16 @@ beam 会用默认浏览器打开本机控制台 `http://127.0.0.1:<端口>/`。�
 和纯文本可直接在页面里查看；每个文件都有「打开位置」，在资源管理器或访达里选中它）；文字消息流，带「读取电脑剪贴板发给手机」和「写入电脑
 剪贴板」；可以把文件拖进来发给手机的区域；以及「安全停止服务」按钮。双击启动时，文件默认
 存到 `Downloads\beam`（或程序旁边的 `beam-inbox`），并显示完整路径。
+
+**列表与删除。** 会越来越长的列表（文字、等待手机下载的文件、来自手机的文件、传输记录）每页
+10 条，最新的在前（等待下载的文件按加入顺序），超过 10 条才出现分页条；来了新文字或新文件也不会
+把你从正在看的那页踢走，删光一页后自动回到前一页。「清除已完成」清掉结束了的传输记录。两边都能
+删除任何一条文字（「删除」，两边同时消失，文字从 beam 内存中抹除）。控制台可以删除收到的文件：
+第一次点只是询问（「确认删除？」），再点一次才从收件文件夹删掉；如果文件收到后在磁盘上被改过
+（大小不同）就保留不删，如果它已变成链接或文件夹，也绝不顺着链接去删，只移除列表项。手动删掉的
+文件、甚至整个收件文件夹被删，都会在 1 秒内从列表消失（正在预览的会自动关闭）；下次上传或点
+「打开文件夹」时自动重建收件文件夹，但绝不覆盖同名的普通文件。页面按你选的主题启动（与
+acuens.dev 相同：深色从第一帧就是深色，不闪白）。
 
 第一次运行时，Windows Defender 防火墙会询问是否允许 `beam.exe` 接受连接：请允许「专用网络」，
 否则手机连不上。macOS 版没有做公证：先按下文校验，再执行
@@ -131,8 +141,9 @@ gh attestation verify beam-v1.0.0-linux-x86_64 --repo acuens/beam
 chmod +x beam-v1.0.0-linux-x86_64 && ./beam-v1.0.0-linux-x86_64 --selftest
 ```
 
-把 `v1.0.0` 换成你下载的版本。Linux 版需要 glibc 2.34 或更新；macOS 版支持 macOS 12 及以上
-（Apple 芯片）；Windows 版没有代码签名，只导入系统 DLL。
+把 `v1.0.0` 换成你下载的版本。Linux 版需要 glibc 2.34 或更新；Windows 版没有代码签名，只导入
+系统 DLL；macOS 版只在指定构建时才有，带 macOS 版的发布支持 macOS 12 及以上（Apple 芯片）。
+各版本的变化见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 从源码构建
 
@@ -147,9 +158,12 @@ chmod +x beam-v1.0.0-linux-x86_64 && ./beam-v1.0.0-linux-x86_64 --selftest
 ./build.sh audit     # 硬性闸门：WASM、程序、网页、隐私
 ./build.sh           # 以上四步
 ./build.sh browser   # 用无头 Chrome 测真实运行的 beam（test/browser_check.mjs）
+SANITIZE=1 ./build.sh test   # Linux、macOS：在 ASan、UBSan、LSan 构建上跑同一套测试
 ```
 
-生成的文件都在 `build/` 里，仓库不提交任何生成物。
+生成的文件都在 `build/` 里，仓库不提交任何生成物。CI（`.github/workflows/ci.yml`，手动启动）
+在 Linux 和 Windows 上构建、测试、审计（Windows 上分别用 GCC 和 Clang，Clang 配同版本的 lld）；
+macOS 只在指定时运行（`-f include_macos=true`），失败也不阻塞。
 
 `./build.sh test` 会跑：
 
@@ -157,7 +171,9 @@ chmod +x beam-v1.0.0-linux-x86_64 && ./beam-v1.0.0-linux-x86_64 --selftest
   2.5.2、2.6.2、2.8.2、A.3 #1），以及与 Python 参考实现对照的 Poly1305 进位边界用例；分块流的
   篡改测试（翻转密文、标签或 AAD 的一位，调换块顺序，截短整条流，换方向，换密钥：全部被拒绝）；
   文件名边界（`../etc/passwd`、`..\a\b`、`CON.txt`、空名、超长 UTF-8、控制字符和双向控制
-  字符、超长编码的 UTF-8、自动编号）；二维码结构和一个固定矩阵；内置自检。
+  字符、超长编码的 UTF-8、自动编号）；二维码结构和一个固定矩阵；内置自检；`beam_wipe`；
+  以及在真实文件夹上测试 `plat_ensure_dir`（一次补齐多级缺失目录、对已有目录重复调用、遇到同名
+  普通文件时拒绝且该文件原封不动、绝不穿过悬空链接去建目录）和 `plat_file_kind`（不跟随链接）。
 - `test/e2e_test.py`（只用 Python 标准库），带一份独立的 Python 协议实现
   （`test/beam_ref.py`）和一个独立的二维码解码器（`test/qr_decode.py`）：
   - 原生核心和 `beam_crypto.wasm`（由 `test/wasm_check.mjs` 在 Bun 或 Node.js 里运行：
@@ -168,6 +184,12 @@ chmod +x beam-v1.0.0-linux-x86_64 && ./beam-v1.0.0-linux-x86_64 --selftest
     带 `../` 的文件名落在收件目录里；同名文件自动编号；空文件、UTF-8 文件名和 3.5 MiB 文件
     （4 块）上传、4.5 MiB 文件（5 块）下载，SHA-256 一致；文字双向往返；终端里和控制台 SVG
     里的二维码都能解出手机地址；Ctrl+C 和「停止」都会抹除密钥、删除未完成的文件；
+  - 删除：两边都能删文字（无密钥 401、重复删 404、非法 id 400），`msg_ids` 随之更新，等待中的
+    长轮询立即返回，新消息 id 仍然递增；收到的文件只有控制台能删（手机 403），接收中或磁盘上被改过
+    时返回 409，被换成链接或文件夹时不碰磁盘；
+  - 手动删掉的文件 2 秒内从列表消失（紧接着预览会得到 410 并立即移除）；整个收件文件夹被删时
+    列表清空，下次上传自动重建（Linux 和 macOS 上「打开文件夹」也会重建）；原位置变成同名普通
+    文件时上传干净失败、该文件逐字节不变；上传中途文件夹被删时返回 JSON 错误，下一次上传正常；
   - 在终端里（伪终端；Windows 上用按 MSYS2 终端规则命名的管道）二维码彩色输出、正方形、四边
     各 2 格静区；Linux 和 macOS 上用假的浏览器启动程序检查：在终端里会自动打开控制台，加
     `--no-open`、设置了 `CI`、`SSH_CONNECTION`、`SSH_TTY`、输出到管道，或（Linux）既没有
@@ -177,14 +199,19 @@ chmod +x beam-v1.0.0-linux-x86_64 && ./beam-v1.0.0-linux-x86_64 --selftest
   - `src/net/gunzip.c`（经 `test/gunzip_check.c`）跑约 1,900 条向量：zlib 多个压缩级别与全部策略、
     所有可选头字段、每一种截断、随机位翻转和手工构造的非法流，缓冲区都按精确长度分配。
 - `./build.sh browser`：无头 Chrome 打开控制台，并用一个类似局域网的主机名（不是安全上下文，
-  没有 `crypto.subtle`）以 390 px 宽打开手机页；真实地加密上传、下载和收发文字；0 条控制台
-  报错，0 个失败或外部请求；CSP 拦下了注入的内联脚本。
+  没有 `crypto.subtle`）以 390 px 宽打开手机页；真实地加密上传、下载和收发文字；保存为深色时
+  第一帧就是深色（`data-theme`、根元素背景 `#0b0d0e`、`no-anim`，加载后恢复过渡动画）；文字、
+  等待下载、来自手机和传输记录四个列表每页 10 条，长轮询刷新不跳页，删光一页自动回退，缩略图按页
+  拉取；页面内删除、磁盘上删掉的文件从列表消失、正在预览的文件被删时灯箱自动关闭；0 条控制台报错，
+  0 个失败或外部请求；CSP 拦下了注入的内联脚本。
 
 `./build.sh audit` 在以下任一情况下失败：WASM 模块达到 14,336 字节，或有导入、多余的导出、
 自定义段、可增长的内存；程序达到 204,800 字节，或链接了系统库以外的东西（`libc.so.6`；
 `libSystem.B.dylib`；系统 DLL，不能有 MinGW 运行时 DLL），或缺少加固（PIE、RELRO、BIND_NOW、
 不可执行栈、栈保护；Windows 上的 ASLR 和 DEP），或 `--selftest` 不通过；网页的 CSP 与规定
-不一致，有内联代码、外部资源，或配色与字体和 acuens.github.io 不一致；任何文件、Git 对象或提交
+不一致，有内联代码、外部资源，配色与字体和 acuens.github.io 不一致，或 `theme.js` 不是 gzip 后
+小于 200 字节的同步 acuens.dev 主题脚本；workflow 会自动启动、会被 macOS 阻塞，或在 Windows 上装
+Clang 却不装配套的 lld；任何文件、Git 对象或提交
 里出现个人目录路径、访问令牌、私钥或邮箱地址（GitHub noreply 地址除外），或有其他身份的提交。
 
 ## 目录
@@ -194,7 +221,7 @@ src/core/    beam.h、beam_crypto.c（原语、密钥、分块、信封）、bea
 src/net/     plat.h、plat_posix.c、plat_win.c（套接字、网卡、文件、剪贴板）、server.c、server.h、
              gunzip.c、gunzip.h（给不支持 gzip 的客户端解压内嵌网页）
 src/cli.c    主程序；src/wasm_api.c：WASM 模块的导出
-web/         index.html、style.css、app.js、icon.svg（内嵌进程序）
+web/         index.html、style.css、theme.js、app.js、icon.svg（内嵌进程序）
 tools/       pack_web.py
 test/        test_core.c、gunzip_check.c、e2e_test.py、beam_ref.py、qr_decode.py、wasm_check.mjs、
              browser_check.mjs、audit.py

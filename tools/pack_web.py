@@ -17,6 +17,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ASSETS = [
     ("/", "web/index.html", "text/html; charset=utf-8"),
     ("/style.css", "web/style.css", "text/css; charset=utf-8"),
+    ("/theme.js", "web/theme.js", "text/javascript; charset=utf-8"),
     ("/app.js", "web/app.js", "text/javascript; charset=utf-8"),
     ("/icon.svg", "web/icon.svg", "image/svg+xml"),
     ("/beam_crypto.wasm", "build/beam_crypto.wasm", "application/wasm"),
